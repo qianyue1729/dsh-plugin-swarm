@@ -1,0 +1,9 @@
+# DeepSeek Harness (DSH) bundle patch for dsh-plugin-swarm.
+# Install via: dsh plugin add dsh-plugin-swarm (or local path / tarball).
+- insert:
+    - id: dsh-plugin-swarm
+      name: dsh-plugin-swarm
+      config:
+        maxSquadDepth: 3
+        hibernateAfterIdleMs: 60000
+        autoOpenDashboard: true

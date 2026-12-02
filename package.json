@@ -1,0 +1,92 @@
+{
+  "name": "dsh-plugin-swarm",
+  "version": "1.0.0",
+  "description": "Vendor-neutral multi-agent Swarm orchestration plugin for DeepSeek Harness (DSH): bring your own APIs & Coding Plans (OpenAI/Anthropic compatible) or connect CLI & ACP coding agents (Claude Code, Codex, Gemini CLI, OpenCode, ZCode, Antigravity, Custom ACP) with fractal squads, 2-level Git worktrees, 0-Token/0-RAM hibernation, Pareto routing, and an interactive Orbital Graph Dashboard.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/qianyue1729/dsh-plugin-swarm.git"
+  },
+  "homepage": "https://github.com/qianyue1729/dsh-plugin-swarm#readme",
+  "bugs": {
+    "url": "https://github.com/qianyue1729/dsh-plugin-swarm/issues"
+  },
+  "type": "module",
+  "main": "lib/index.js",
+  "types": "lib/types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/types/host/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./client": {
+      "types": "./lib/types/client/index.d.ts",
+      "default": "./lib/client.js"
+    },
+    "./mcp-bridge": "./lib/mcp-bridge.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib/",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-sidebar-right",
+        "@deepseek-ai/dsh-client-ui-session",
+        "@deepseek-ai/dsh-client-ui-commands"
+      ]
+    }
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "pack:tgz": "npm run build && npm pack"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": ">=0.0.0 || *"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/katex": "^0.16.8",
+    "@types/node": "^22.15.0",
+    "@types/react": "^18.3.1",
+    "@types/react-dom": "^18.3.0",
+    "esbuild": "^0.25.2",
+    "katex": "^0.19.1",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh-plugin",
+    "multi-agent",
+    "swarm",
+    "coding-plan",
+    "acp",
+    "mcp",
+    "claude-code",
+    "codex",
+    "gemini-cli",
+    "opencode"
+  ]
+}

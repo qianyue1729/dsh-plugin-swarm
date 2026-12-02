@@ -1,0 +1,627 @@
+/**
+ * DSH Host-Side Cordis Plugin Entry (`dsh-plugin-swarm`):
+ *
+ * Seamlessly integrates with DeepSeek Harness via Cordis dependency injection without modifying a single line
+ * of DSH core:
+ *   1. Provides `ctx.swarm` (`SwarmService`) backed by Node 22+ `node:sqlite`, 2-level Git Worktrees,
+ *      Pareto Router, Track 1 (DSH in-process continuable agents + multi-vendor Coding Plans), and
+ *      Track 2 (Antigravity ACP, Claude Code, Codex, OpenCode, Gemini CLI persistent drivers).
+ *   2. Registers `swarm_control`, `board_post`, `board_read`, and `swarm_park` on `ctx.tools`.
+ *   3. Registers `/swarm <task>` slash command on `ctx.commands`.
+ *   4. Injects active Swarm Coordinator guidance into `ctx.systemPrompt`.
+ *   5. Mounts authenticated `/api/dsh-swarm` REST + SSE endpoints on `ctx.webServer`.
+ */
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { AntigravityAcpDriver } from '../core/drivers/antigravity.ts'
+import { CustomAcpDriver } from '../core/drivers/custom-acp.ts'
+import { ClaudeCodeDriver, CodexDriver, createGeminiCliDriver, createOpenCodeDriver } from '../core/drivers/external-pilots.ts'
+import { DshInProcessDriver, type DshRuntimeHostBridge } from '../core/drivers/in-process.ts'
+import { ZCodeDriver } from '../core/drivers/zcode.ts'
+import { SwarmSecretStore } from '../core/providers.ts'
+import { SwarmRouter } from '../core/router.ts'
+import { SwarmService } from '../core/service.ts'
+import { SwarmStore } from '../core/store.ts'
+import { SwarmWorkspaceManager } from '../core/workspace.ts'
+import { createSwarmHttpHandler, type ConnectionAuthChecker } from './http-api.ts'
+
+export const name = 'dsh-plugin-swarm'
+// Note: Optional DSH host services (`webServer`, `tools`, `commands`, `systemPrompt`) are injected
+// dynamically via `ctx.inject(...)` inside `apply()` so the plugin activates cleanly across
+// `web`, `tui`, `headless`, and `acp` profiles without blocking on web-only services.
+
+export interface PluginConfig {
+  dbPath?: string
+  worktreesRoot?: string
+  maxSquadDepth?: number
+  hibernateAfterIdleMs?: number
+  routerEndpoints?: string[]
+  autoOpenDashboard?: boolean
+}
+
+// Minimal duck-typed Cordis Context surface so the plugin has zero hard version coupling to internal DSH RC types.
+interface DshHostContext {
+  logger?: { info: (...args: unknown[]) => void; warn: (...args: unknown[]) => void }
+  effect?: (cb: () => void | (() => void | Promise<void>), label?: string) => void
+  inject?: (deps: string[], cb: (subCtx: DshHostContext) => void) => void
+  provide?: (name: string, value?: unknown, immediate?: boolean) => void
+  get?: (key: string) => unknown
+  on?: (event: string, listener: (...args: unknown[]) => void) => (() => void) | void
+  swarm?: SwarmService
+  tools?: {
+    register: (tool: Record<string, unknown>) => (() => void) | void
+  }
+  commands?: {
+    register: (spec: Record<string, unknown>) => (() => void) | void
+  }
+  systemPrompt?: {
+    section: (spec: { name: string; order: number; text: (c: { agent?: { session?: { id?: string } } }) => string }) => (() => void) | void
+    getSectionOrder?: (key: string) => number
+  }
+  webServer?: {
+    port?: number
+    register: (route: { kind: 'exact' | 'prefix'; path: string; handler: (req: never, res: never) => void | Promise<void> }) => () => void
+  }
+  connection?: ConnectionAuthChecker
+  llm?: {
+    listProviders?: () => Array<{ id: string; displayName?: string; models?: Array<{ id: string; name?: string; efforts?: string[]; vision?: boolean }> }>
+  }
+  subagents?: {
+    startContinuable?: (spec: Record<string, unknown>) => Promise<{ id: string }>
+    sendMessage?: (spec: Record<string, unknown>) => Promise<unknown>
+  }
+  agents?: {
+    get?: (sessionId: string) => { followup?: (msg: unknown) => void } | undefined
+  }
+}
+
+export function apply(ctx: DshHostContext, config: PluginConfig = {}): void {
+  const dshHome = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
+  const dbPath = config.dbPath || path.join(dshHome, 'swarm', 'swarms.sqlite')
+  const worktreesRoot = config.worktreesRoot || path.join(dshHome, 'swarm-worktrees')
+  const secretsPath = path.join(dshHome, 'swarm-secrets.json')
+
+  const hereDir = path.dirname(fileURLToPath(import.meta.url))
+  const mcpBridgePath = path.join(hereDir, 'mcp-bridge.js')
+  const standaloneBundlePath = path.join(hereDir, 'standalone.js')
+
+  const store = new SwarmStore(dbPath)
+  const workspaces = new SwarmWorkspaceManager(worktreesRoot)
+  const router = new SwarmRouter({ endpoints: config.routerEndpoints })
+  const secrets = new SwarmSecretStore(secretsPath)
+
+  // Live bridge into DSH's own ctx.llm + ctx.subagents (always use ctx.get() in Cordis so uninjected reads never throw!)
+  const readOptional = <T>(c: DshHostContext, key: keyof DshHostContext): T | undefined => {
+    if (typeof c.get === 'function') return c.get(String(key)) as T | undefined
+    return c[key] as T | undefined
+  }
+
+  // Track live DSH child session ids -> swarm member ownership for real-time CoT & text streaming!
+  const sessionMemberMap = new Map<string, { swarmId: string; memberName: string }>()
+  const streamStateBySession = new Map<
+    string,
+    {
+      thoughtId: string | null
+      thoughtStartAt: number
+      outId: string | null
+      outStartAt: number
+      toolCalls: Map<string, { name: string; args: string }>
+    }
+  >()
+
+  const dshBridge: DshRuntimeHostBridge = {
+    listLlmModels: async () => {
+      const llm = readOptional<DshHostContext['llm']>(ctx, 'llm')
+      if (!llm?.listProviders) return []
+      const out: Array<{ providerId: string; providerLabel: string; modelId: string; modelLabel: string; efforts?: string[]; vision?: boolean }> = []
+      for (const p of llm.listProviders()) {
+        for (const m of p.models ?? []) {
+          out.push({
+            providerId: p.id,
+            providerLabel: p.displayName || p.id,
+            modelId: m.id,
+            modelLabel: m.name || m.id,
+            efforts: m.efforts,
+            vision: m.vision,
+          })
+        }
+      }
+      return out
+    },
+    runInProcessSubagent: async (input) => {
+      const t0 = Date.now()
+      const subagents = readOptional<DshHostContext['subagents']>(ctx, 'subagents')
+      if (!subagents?.startContinuable) {
+        throw new Error('DSH ctx.subagents continuable provider is not mounted')
+      }
+      if (!input.childSessionId) {
+        const started = await subagents.startContinuable({
+          provider: 'spawn',
+          parentSessionId: input.parentSessionId,
+          prompt: input.prompt,
+          cwd: input.cwd,
+          agentOptions: {
+            provider: input.providerId,
+            model: input.modelId,
+            ...(input.effort ? { reasoningEffort: input.effort } : {}),
+          },
+          toolFilter: input.readOnly ? { deny: ['bash', 'pwsh', 'write_file', 'edit_file', 'delete_file'] } : undefined,
+        })
+        const childId = (started as { id?: string; childId?: string }).childId ?? started.id
+        if (childId) {
+          sessionMemberMap.set(childId, { swarmId: input.swarmId, memberName: input.memberName })
+        }
+        return {
+          ok: true,
+          sessionId: childId,
+          output: '',
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheReadTokens: 0,
+          durationMs: Math.max(1, Date.now() - t0),
+        }
+      }
+      sessionMemberMap.set(input.childSessionId, { swarmId: input.swarmId, memberName: input.memberName })
+      if (subagents.sendMessage) {
+        await subagents.sendMessage({
+          targetSessionId: input.childSessionId,
+          text: input.prompt,
+        })
+      }
+      return {
+        ok: true,
+        sessionId: input.childSessionId,
+        output: '',
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        durationMs: Math.max(1, Date.now() - t0),
+      }
+    },
+  }
+
+  let webServerPort: number | null = null
+  let discoveredApiOrigin: string | null = null
+
+  const service = new SwarmService({
+    store,
+    workspaces,
+    router,
+    secrets,
+    drivers: [
+      new DshInProcessDriver({
+        getProviders: () => store.listProviders(),
+        secrets,
+        bridge: dshBridge,
+      }),
+      new ClaudeCodeDriver(),
+      new CodexDriver(),
+      createOpenCodeDriver(),
+      createGeminiCliDriver(),
+      new ZCodeDriver(),
+      new AntigravityAcpDriver(),
+      new CustomAcpDriver(path.join(dshHome, 'swarm', 'custom-acp.json')),
+    ],
+    maxSquadDepth: config.maxSquadDepth ?? 3,
+    hibernateAfterIdleMs: config.hibernateAfterIdleMs ?? 60_000,
+    mcpBridgeScriptPath: mcpBridgePath,
+    internalApiUrl: () => {
+      if (webServerPort) return `http://127.0.0.1:${webServerPort}/api/dsh-swarm`
+      if (discoveredApiOrigin) return `${discoveredApiOrigin}/api/dsh-swarm`
+      return null
+    },
+    onCoordinatorWake: ({ rootSessionId, prompt }) => {
+      const agents = readOptional<DshHostContext['agents']>(ctx, 'agents')
+      const liveAgent = agents?.get?.(rootSessionId)
+      if (liveAgent?.followup) {
+        liveAgent.followup({
+          role: 'user',
+          content: [{ type: 'text', text: prompt }],
+          source: { kind: 'user' },
+          timestamp: Date.now(),
+        })
+      }
+    },
+  })
+
+  if (ctx.provide) {
+    ctx.provide('swarm', service, true)
+  } else {
+    ctx.swarm = service
+  }
+
+  // Lifecycle disposal
+  ctx.effect?.(() => async () => {
+    await service.dispose()
+    store.close()
+  }, 'dsh-plugin-swarm: dispose')
+
+  // Live DSH Agent Stream Bridge: captures real-time CoT reasoning-delta, text-delta, tool calls, and tool results
+  // from BOTH the active Swarm Coordinator session AND any DSH in-process continuable child agents!
+  if (typeof ctx.on === 'function') {
+    const resolveOwner = (sessionId: string | undefined): { swarmId: string; memberName: string } | null => {
+      if (!sessionId) return null
+      const mapped = sessionMemberMap.get(sessionId)
+      if (mapped) return mapped
+      const rootSwarm = store.findSwarmByRootSession(sessionId)
+      if (rootSwarm) return { swarmId: rootSwarm, memberName: 'coordinator' }
+      return null
+    }
+
+    const offStream = ctx.on('agent/assistant-stream', (payload: unknown) => {
+      const p = payload as {
+        agent?: { id?: string; session?: { id?: string } }
+        frame?: {
+          type?: 'start' | 'chunk' | 'end'
+          attemptId?: string
+          chunk?: {
+            type?: string
+            text?: string
+            id?: string
+            name?: string
+            argumentsDelta?: string
+            block?: { type?: string; id?: string; name?: string; input?: unknown }
+          }
+        }
+      }
+      const sid = p?.agent?.session?.id ?? p?.agent?.id
+      const owner = resolveOwner(sid)
+      if (!owner || !sid || !p?.frame) return
+
+      let st = streamStateBySession.get(sid)
+      if (!st) {
+        st = { thoughtId: null, thoughtStartAt: 0, outId: null, outStartAt: 0, toolCalls: new Map() }
+        streamStateBySession.set(sid, st)
+      }
+
+      const closeThought = () => {
+        if (!st!.thoughtId) return
+        service.recordTranscript({
+          swarmId: owner.swarmId,
+          memberName: owner.memberName,
+          kind: 'thought',
+          title: '深度思考 (DSH)',
+          text: '',
+          delta: true,
+          streamId: st!.thoughtId,
+          status: 'done',
+          durationMs: Math.max(1, Date.now() - st!.thoughtStartAt),
+        })
+        st!.thoughtId = null
+      }
+
+      const closeOut = () => {
+        if (!st!.outId) return
+        service.recordTranscript({
+          swarmId: owner.swarmId,
+          memberName: owner.memberName,
+          kind: 'assistant',
+          text: '',
+          delta: true,
+          streamId: st!.outId,
+          status: 'done',
+          durationMs: Math.max(1, Date.now() - st!.outStartAt),
+        })
+        st!.outId = null
+      }
+
+      if (p.frame.type === 'end') {
+        closeThought()
+        closeOut()
+        st.toolCalls.clear()
+        return
+      }
+
+      if (p.frame.type === 'chunk' && p.frame.chunk) {
+        const c = p.frame.chunk
+        if (c.type === 'reasoning-delta' && c.text) {
+          if (!st.thoughtId) {
+            st.thoughtId = `dsh-cot-${p.frame.attemptId ?? Date.now()}`
+            st.thoughtStartAt = Date.now()
+          }
+          service.recordTranscript({
+            swarmId: owner.swarmId,
+            memberName: owner.memberName,
+            kind: 'thought',
+            title: '深度思考 (DSH)',
+            text: c.text,
+            delta: true,
+            streamId: st.thoughtId,
+            status: 'streaming',
+          })
+        } else if (c.type === 'text-delta' && c.text) {
+          closeThought()
+          if (!st.outId) {
+            st.outId = `dsh-out-${p.frame.attemptId ?? Date.now()}`
+            st.outStartAt = Date.now()
+          }
+          service.recordTranscript({
+            swarmId: owner.swarmId,
+            memberName: owner.memberName,
+            kind: 'assistant',
+            text: c.text,
+            delta: true,
+            streamId: st.outId,
+            status: 'streaming',
+          })
+        } else if (c.type === 'tool-call-delta' && c.id) {
+          closeThought()
+          const tc = st.toolCalls.get(c.id) ?? { name: c.name || 'tool', args: '' }
+          if (c.name) tc.name = c.name
+          if (c.argumentsDelta) tc.args += c.argumentsDelta
+          st.toolCalls.set(c.id, tc)
+        } else if (c.type === 'block-end' && c.block?.type === 'tool_use') {
+          closeThought()
+          const id = c.block.id ?? null
+          const tracked = id ? st.toolCalls.get(id) : undefined
+          service.recordTranscript({
+            swarmId: owner.swarmId,
+            memberName: owner.memberName,
+            kind: 'tool_call',
+            title: c.block.name || tracked?.name || 'tool',
+            text: c.block.input ? JSON.stringify(c.block.input).slice(0, 1400) : tracked?.args.slice(0, 1400) || '{}',
+            toolCallId: id,
+            status: 'streaming',
+          })
+          if (id) st.toolCalls.delete(id)
+        }
+      }
+    })
+
+    const offSessionEvent = ctx.on('session/event', (session: unknown, event: unknown) => {
+      const s = session as { id?: string }
+      const ev = event as { type?: string; data?: { toolCallId?: string; toolName?: string; name?: string; isError?: boolean; content?: unknown } }
+      const owner = resolveOwner(s?.id)
+      if (!owner || ev?.type !== 'tool/result') return
+      const content = ev.data?.content
+      const text = typeof content === 'string'
+        ? content
+        : Array.isArray(content)
+          ? content.map((b) => (typeof b === 'object' && b && 'text' in b ? String((b as { text?: unknown }).text ?? '') : JSON.stringify(b))).join('\n')
+          : JSON.stringify(content ?? '')
+      service.recordTranscript({
+        swarmId: owner.swarmId,
+        memberName: owner.memberName,
+        kind: 'tool_result',
+        title: ev.data?.toolName || ev.data?.name || 'tool_result',
+        text: text.slice(0, 3000),
+        toolCallId: ev.data?.toolCallId ?? null,
+        status: ev.data?.isError ? 'error' : 'done',
+      })
+    })
+
+    ctx.effect?.(() => () => {
+      if (typeof offStream === 'function') offStream()
+      if (typeof offSessionEvent === 'function') offSessionEvent()
+    }, 'dsh-plugin-swarm: live stream bridge')
+  }
+
+  // Helper to resolve active swarmId for the calling DSH agent/session
+  const resolveSwarmId = (args: Record<string, unknown>, exec?: { agent?: { session?: { id?: string } } }): string => {
+    if (typeof args.swarmId === 'string' && args.swarmId.trim()) return args.swarmId.trim()
+    const sessionId = exec?.agent?.session?.id
+    if (sessionId) {
+      const bound = store.findSwarmByRootSession(sessionId)
+      if (bound) return bound
+    }
+    const latest = service.listSwarms()[0]
+    if (latest) return latest.id
+    throw new Error('当前会话尚未启动 Swarm，请先执行 /swarm <任务描述> 或在右侧 Swarm 看板中启动集群。')
+  }
+
+  // 1. Mount HTTP + SSE API on DSH's webServer (when running in `dsh web` or `dsh desktop`)
+  const mountWeb = (webCtx: DshHostContext) => {
+    const ws = webCtx.webServer
+    if (!ws) return
+    webServerPort = ws.port ?? null
+    const handler = createSwarmHttpHandler({
+      service,
+      getConnection: () => readOptional<ConnectionAuthChecker>(webCtx, 'connection'),
+      standaloneBundlePath,
+      onHostDiscovered: (origin) => {
+        if (!discoveredApiOrigin) discoveredApiOrigin = origin
+      },
+    })
+    webCtx.effect?.(
+      () => ws.register({ kind: 'prefix', path: '/api/dsh-swarm', handler: handler as never }),
+      'dsh-plugin-swarm: webServer /api/dsh-swarm',
+    )
+    ctx.logger?.info?.('dsh-plugin-swarm: mounted /api/dsh-swarm (preview: /api/dsh-swarm/preview)')
+  }
+  if (ctx.inject) ctx.inject(['webServer'], mountWeb)
+  else if (ctx.webServer) mountWeb(ctx)
+
+  // 2. Register Swarm LLM tools on `ctx.tools` (strict DSH ToolDefinition JSON Schema contract)
+  const mountTools = (toolCtx: DshHostContext) => {
+    const tools = toolCtx.tools
+    if (!tools) return
+    const registerOne = (def: {
+      name: string
+      description: string
+      properties: Record<string, Record<string, unknown>>
+      required?: string[]
+      execute: (args: Record<string, unknown>, exec?: { agent?: { session?: { id?: string } } }) => Promise<unknown>
+    }) => {
+      const dispose = tools.register({
+        name: def.name,
+        description: def.description,
+        parameters: {
+          type: 'object',
+          properties: def.properties,
+          ...(def.required && def.required.length > 0 ? { required: def.required } : {}),
+        },
+        output: {
+          schema: {},
+          render: (_args: unknown, val: unknown) => [{ type: 'text', text: JSON.stringify(val, null, 2) }],
+        },
+        execute: def.execute,
+        presentCall: (a: unknown) => ({ card: 'generic', title: def.name, kind: 'other', rawInput: a }),
+      })
+      if (typeof dispose === 'function') toolCtx.effect?.(() => dispose, `dsh-plugin-swarm: tool ${def.name}`)
+    }
+
+    registerOne({
+      name: 'swarm_control',
+      description:
+        'Control the cross-vendor DSH Swarm cluster (actions: models, route, add, create_squad, plan, memory_read, memory_write, retro, respawn, model, kill, status, telemetry).',
+      properties: {
+        action: { type: 'string', description: 'Swarm control action name' },
+        swarmId: { type: 'string', description: 'Optional swarmId (defaults to active session swarm)' },
+        name: { type: 'string', description: 'Member roster name' },
+        brief: { type: 'string', description: 'Worker assignment brief' },
+        role: { type: 'string', description: 'Member role: squad_lead | worker | verifier' },
+        squadId: { type: 'string', description: 'Squad id' },
+        parentSquadId: { type: 'string', description: 'Optional parent squad id for nested fractal sub-squads (auto-inferred when called by a squad lead)' },
+        title: { type: 'string', description: 'Swarm or squad title' },
+        goal: { type: 'string', description: 'Squad goal' },
+        workspace: { type: 'string', description: 'inherit | share' },
+        capability: { type: 'string', description: 'develop | readOnly' },
+        autoRoute: { type: 'boolean', description: 'Auto-route via 4B/Pareto router' },
+        target: { type: 'string', description: 'Explicit <backend>::<providerId>::<modelId> target' },
+        tasks: { type: 'array', items: { type: 'string' }, description: 'Per-worker parallel shard targets' },
+        scope: { type: 'string', description: 'Memory scope: global | squad' },
+        content: { type: 'string', description: 'Memory markdown content' },
+        handoff: { type: 'string', description: 'Concise handoff summary for respawn' },
+        escalate: { type: 'boolean', description: 'Escalate model tier on switch/respawn' },
+        plan: { type: 'object', description: 'Overview plan { goal, tasks, threads }', additionalProperties: true },
+      },
+      required: ['action'],
+      execute: async (args, exec) => {
+        const swarmId = resolveSwarmId(args, exec)
+        const caller = typeof args.callerName === 'string' ? args.callerName : 'coordinator'
+        return service.executeSwarmTool(swarmId, caller, 'swarm_control', args)
+      },
+    })
+
+    registerOne({
+      name: 'board_post',
+      description: 'Post a message to the Swarm shared board with explicit @mentions and optional channel (#exec, #main, #squad-*).',
+      properties: {
+        text: { type: 'string', description: 'Message content with @mentions' },
+        channel: { type: 'string', description: 'Target channel (default main / squad channel)' },
+        swarmId: { type: 'string', description: 'Optional swarmId' },
+      },
+      required: ['text'],
+      execute: async (args, exec) => {
+        const swarmId = resolveSwarmId(args, exec)
+        const caller = typeof args.callerName === 'string' ? args.callerName : 'coordinator'
+        return service.executeSwarmTool(swarmId, caller, 'board_post', args)
+      },
+    })
+
+    registerOne({
+      name: 'board_read',
+      description: 'Read Swarm board posts from permitted channels after a #seq cursor.',
+      properties: {
+        channel: { type: 'string', description: 'Optional channel filter' },
+        afterSeq: { type: 'number', description: 'Read posts strictly after this #seq' },
+        limit: { type: 'number', description: 'Maximum posts to return' },
+        swarmId: { type: 'string', description: 'Optional swarmId' },
+      },
+      execute: async (args, exec) => {
+        const swarmId = resolveSwarmId(args, exec)
+        const caller = typeof args.callerName === 'string' ? args.callerName : 'coordinator'
+        return service.executeSwarmTool(swarmId, caller, 'board_read', args)
+      },
+    })
+
+    registerOne({
+      name: 'swarm_park',
+      description: 'Enter 0-Token hibernation after delivering your update; auto-wakes on next @mention.',
+      properties: {
+        mentionsOnly: { type: 'boolean', description: 'Wake only on direct @mentions (default true)' },
+        swarmId: { type: 'string', description: 'Optional swarmId' },
+      },
+      execute: async (args, exec) => {
+        const swarmId = resolveSwarmId(args, exec)
+        const caller = typeof args.callerName === 'string' ? args.callerName : 'coordinator'
+        return service.executeSwarmTool(swarmId, caller, 'swarm_park', args)
+      },
+    })
+  }
+  if (ctx.inject) ctx.inject(['tools'], mountTools)
+  else if (ctx.tools) mountTools(ctx)
+
+  // 3. Register `/swarm <task>` slash command on `ctx.commands`
+  const mountCommands = (cmdCtx: DshHostContext) => {
+    const commands = cmdCtx.commands
+    if (!commands) return
+    const dispose = commands.register({
+      definitionId: 'dsh-plugin-swarm/swarm',
+      name: 'swarm',
+      description: '启动跨厂商多 Agent 蜂群协作模式，并在右侧打开 Swarm 看板',
+      input: { hint: '<任务目标 | status | stop>', attachments: true },
+      handler: async (inv: { agent?: { session?: { id?: string }; cwd?: string; followup?: (msg: unknown) => void }; rawInput?: string }) => {
+        const raw = (inv.rawInput ?? '').trim()
+        const sessionId = inv.agent?.session?.id ?? null
+        const cwd = inv.agent?.cwd || process.cwd()
+
+        if (!raw || raw === 'status') {
+          const list = service.listSwarms()
+          if (list.length === 0) {
+            return { kind: 'success', text: '当前尚无运行中的 Swarm。用法：`/swarm <任务描述>` 启动多 Agent 蜂群。' }
+          }
+          const top = list[0]!
+          return {
+            kind: 'success',
+            text: `活跃集群：${top.title} (${top.id}) · 状态 ${top.status} · 成员 ${top.memberCount} · 小组 ${top.squadCount} · 帖子 ${top.postCount} · 预估成本 $${top.estimatedCostUsd.toFixed(4)}`,
+          }
+        }
+        if (raw === 'stop') {
+          const activeId = (sessionId && store.findSwarmByRootSession(sessionId)) || service.listSwarms()[0]?.id
+          if (!activeId) return { kind: 'error', text: '没有可停止的 Swarm。' }
+          await service.stopSwarm(activeId)
+          return { kind: 'success', text: `已停止集群 ${activeId} 并释放全部子进程。` }
+        }
+
+        const { swarm, coordinatorPrompt } = await service.startSwarm({
+          task: raw,
+          workspacePath: cwd,
+          rootSessionId: sessionId,
+        })
+        if (inv.agent?.followup) {
+          inv.agent.followup({
+            role: 'user',
+            content: [{ type: 'text', text: coordinatorPrompt }],
+            source: { kind: 'user' },
+            timestamp: Date.now(),
+          })
+        }
+        return {
+          kind: 'success',
+          text: `已启动跨厂商蜂群「${swarm.title}」（${swarm.id}）。右侧 Swarm 看板可实时查看进度、消息板、成员与星轨协作图谱。`,
+        }
+      },
+    })
+    if (typeof dispose === 'function') cmdCtx.effect?.(() => dispose, 'dsh-plugin-swarm: command /swarm')
+  }
+  if (ctx.inject) ctx.inject(['commands'], mountCommands)
+  else if (ctx.commands) mountCommands(ctx)
+
+  // 4. Inject dynamic Swarm coordinator prompt section when session has an active swarm
+  const mountPrompt = (pCtx: DshHostContext) => {
+    const sp = pCtx.systemPrompt
+    if (!sp) return
+    const order = sp.getSectionOrder?.('TOOL_GOAL') ?? 420
+    const dispose = sp.section({
+      name: 'plugin:dsh-swarm',
+      order,
+      text: (c) => {
+        const sid = c.agent?.session?.id
+        if (!sid) return ''
+        const swarmId = store.findSwarmByRootSession(sid)
+        if (!swarmId) return ''
+        const snap = service.getSnapshot(swarmId)
+        if (!snap || snap.status !== 'active') return ''
+        return `当前会话已激活 DSH Swarm（swarmId: ${snap.id}，成员 ${snap.members.length}，扇区小组 ${snap.squads.length}）。请使用 swarm_control / board_post / board_read / swarm_park 按「上下文隔离需求 + 集群协同增益」原则按需自适应编排（各扇区负责人均可在需要独立上下文时递归 create_squad 或在扇区内原生 add 协同节点，切忌无必要扩张），完成安排后调用 swarm_park 进入 0-Token 休眠。`
+      },
+    })
+    if (typeof dispose === 'function') pCtx.effect?.(() => dispose, 'dsh-plugin-swarm: prompt section')
+  }
+  if (ctx.inject) ctx.inject(['systemPrompt'], mountPrompt)
+  else if (ctx.systemPrompt) mountPrompt(ctx)
+}
+
+export { SwarmService, SwarmStore, SwarmWorkspaceManager, SwarmRouter, SwarmSecretStore }
+export * from '../shared/types.ts'
