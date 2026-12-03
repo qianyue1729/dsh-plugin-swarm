@@ -1,6 +1,6 @@
 /**
  * Track 2 (Phase 1) Persistent Antigravity ACP Driver:
- *  - Auto-discovers installed `agy_acp_server` across DSH runtimes, ~/.gemini, PATH, or DSH_SWARM_AGY_ACP_BIN
+ *  - Auto-discovers installed `agy_acp_server` across DSH/Antumi runtimes or PATH
  *  - Reads Google OAuth file storage (`~/.gemini/antigravity-acp/acp_token.json`) for login status
  *    and live 5h/weekly quota buckets (`v1internal:retrieveUserQuotaSummary`, in-memory only)
  *  - Spawns persistent ACP JSON-RPC stdio subprocess with:
@@ -91,29 +91,19 @@ export function findAgyCli(home = os.homedir(), envPath = process.env.PATH ?? ''
 }
 
 const ANTIGRAVITY_DEFAULT_MODELS: ReadonlyArray<{ id: string; label: string; efforts: string[] }> = [
-  { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon (ACP)', efforts: ['medium', 'high', 'max'] },
-  { id: 'gemini-4-argon', label: 'Gemini 4 Argon (ACP)', efforts: ['low', 'medium', 'high', 'max'] },
-  { id: 'gemini-4-neon', label: 'Gemini 4 Neon (ACP)', efforts: ['low', 'medium', 'high', 'xhigh'] },
-  { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen (ACP)', efforts: ['low', 'medium', 'high'] },
-  { id: 'claude-opus-5.5', label: 'Claude Opus 5.5 (ACP)', efforts: ['medium', 'high', 'max'] },
-  { id: 'claude-sonnet-5.5', label: 'Claude Sonnet 5.5 (ACP)', efforts: ['medium', 'high'] },
+  { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon', efforts: ['medium', 'high', 'max'] },
+  { id: 'gemini-4-argon', label: 'Gemini 4 Argon', efforts: ['low', 'medium', 'high', 'max'] },
+  { id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'] },
+  { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', efforts: ['low', 'medium', 'high'] },
+  { id: 'claude-opus-5.5', label: 'Claude Opus 5.5 (AGY)', efforts: ['medium', 'high', 'max'] },
+  { id: 'claude-sonnet-5.5', label: 'Claude Sonnet 5.5 (AGY)', efforts: ['medium', 'high'] },
 ]
 
-function resolveAntigravityModels(): ReadonlyArray<{ id: string; label: string; efforts: string[] }> {
-  const custom = (process.env.DSH_SWARM_AGY_MODELS || '')
-    .split(/[,\n]/)
-    .map((s) => s.trim())
-    .filter(Boolean)
-  if (custom.length === 0) return ANTIGRAVITY_DEFAULT_MODELS
-  return custom.map((id) => ({ id, label: `${id} (ACP)`, efforts: ['low', 'medium', 'high'] }))
-}
-
 export function findAntigravityBinary(home = os.homedir(), envPath = process.env.PATH ?? ''): string | null {
-  const envOverride = (process.env.DSH_SWARM_AGY_ACP_BIN || '').trim()
-  if (envOverride && existsSync(envOverride)) return envOverride
   const exe = process.platform === 'win32' ? 'agy_acp_server.exe' : 'agy_acp_server'
   const roots = [
     path.join(home, '.dsh', 'runtimes', 'antigravity-acp'),
+    path.join(home, '.antumi', 'runtimes', 'antigravity-acp'),
     path.join(home, '.gemini', 'antigravity-acp'),
   ]
   for (const root of roots) {
@@ -272,7 +262,7 @@ export class AntigravityAcpDriver implements SwarmExecutionDriver {
       readOnlySupported: true,
       supportsResume: true,
       quota,
-      modelsCount: bin ? resolveAntigravityModels().length : 0,
+      modelsCount: bin ? ANTIGRAVITY_DEFAULT_MODELS.length : 0,
     }
   }
 
@@ -281,7 +271,7 @@ export class AntigravityAcpDriver implements SwarmExecutionDriver {
     if (!bin) return []
     const loggedIn = existsSync(antigravityTokenPath(this.home))
     const quota: SwarmQuotaInfo = loggedIn ? { state: 'ok', label: 'Antigravity OAuth' } : { state: 'unknown', label: '待登录' }
-    return resolveAntigravityModels().map((m) => ({
+    return ANTIGRAVITY_DEFAULT_MODELS.map((m) => ({
       target: `${this.backend}::google::${m.id}`,
       backend: this.backend,
       providerId: 'google',
@@ -321,6 +311,7 @@ export class AntigravityAcpDriver implements SwarmExecutionDriver {
     try {
       let handle = this.live.get(key)
       if (!handle || handle.proc.killed || handle.proc.exitCode !== null) {
+        req.onEvent?.({ kind: 'status', title: 'Antigravity ACP', text: `正在启动 Antigravity ACP 运行时 (${req.modelId})...` })
         handle = await this.spawnAcp(bin, req)
         this.live.set(key, handle)
       }
@@ -354,14 +345,14 @@ export class AntigravityAcpDriver implements SwarmExecutionDriver {
 
         if (req.sessionId) {
           try {
-            await this.rpc(handle, 'session/load', { sessionId: req.sessionId, cwd: req.cwd, mcpServers })
+            await this.rpc(handle, 'session/load', { sessionId: req.sessionId, cwd: req.cwd, mcpServers }, 15_000)
             handle.sessionId = req.sessionId
           } catch {
-            const created = (await this.rpc(handle, 'session/new', { cwd: req.cwd, mcpServers })) as { sessionId?: string }
+            const created = (await this.rpc(handle, 'session/new', { cwd: req.cwd, mcpServers }, 15_000)) as { sessionId?: string }
             handle.sessionId = created.sessionId ?? null
           }
         } else {
-          const created = (await this.rpc(handle, 'session/new', { cwd: req.cwd, mcpServers })) as { sessionId?: string }
+          const created = (await this.rpc(handle, 'session/new', { cwd: req.cwd, mcpServers }, 15_000)) as { sessionId?: string }
           handle.sessionId = created.sessionId ?? null
         }
       }
@@ -625,19 +616,49 @@ export class AntigravityAcpDriver implements SwarmExecutionDriver {
       handle.pending.clear()
     })
 
-    await this.rpc(handle, 'initialize', {
-      protocolVersion: 1,
-      clientCapabilities: {},
-      clientInfo: { name: 'dsh-plugin-swarm', version: '0.2.0' },
-    })
+    await this.rpc(
+      handle,
+      'initialize',
+      {
+        protocolVersion: 1,
+        clientCapabilities: {},
+        clientInfo: { name: 'dsh-plugin-swarm', version: '0.9.2' },
+      },
+      25_000,
+    )
 
     return handle
   }
 
-  private rpc(handle: LiveAcpProcess, method: string, params: Record<string, unknown>): Promise<unknown> {
+  private rpc(
+    handle: LiveAcpProcess,
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs?: number,
+  ): Promise<unknown> {
     const id = handle.nextId++
     return new Promise((resolve, reject) => {
-      handle.pending.set(id, { resolve, reject })
+      let timer: ReturnType<typeof setTimeout> | null = null
+      const wrappedResolve = (val: unknown) => {
+        if (timer) clearTimeout(timer)
+        resolve(val)
+      }
+      const wrappedReject = (err: Error) => {
+        if (timer) clearTimeout(timer)
+        reject(err)
+      }
+      if (timeoutMs && timeoutMs > 0) {
+        timer = setTimeout(() => {
+          handle.pending.delete(id)
+          reject(
+            new Error(
+              `Antigravity ACP ${method} 超时 (${Math.round(timeoutMs / 1000)}s，可能因本机代理无法访问 oauth2.googleapis.com:443 或 ACP 冷启动过慢)`,
+            ),
+          )
+        }, timeoutMs)
+        timer.unref?.()
+      }
+      handle.pending.set(id, { resolve: wrappedResolve, reject: wrappedReject })
       handle.proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`)
     })
   }

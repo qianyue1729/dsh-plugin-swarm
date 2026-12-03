@@ -105,7 +105,8 @@ function extractCleanZCodeError(rawStderr: string): string {
       l.length <= 280 &&
       !/^ZCode Built-in skipped/i.test(l) &&
       !/\\vendor\\zcode\.cjs/i.test(l) &&
-      !/^\s*at\s+/.test(l),
+      !/^\s*at\s+/.test(l) &&
+      !/^(?:error:\s*)?[\{\}\[\],]+$/i.test(l),
   )
   return clean.slice(0, 4).join(' | ').slice(0, 400)
 }
@@ -248,7 +249,7 @@ export class ZCodeDriver implements SwarmExecutionDriver {
             label: `${m.label || m.modelId} (ZCode)`,
             efforts: sanitizeZCodeEfforts(m.thoughtLevels),
           })
-          if (discovered.length >= 12) break
+          if (discovered.length >= 30) break
         }
       } catch {
         // Fall back to standard ZCode GLM coding models

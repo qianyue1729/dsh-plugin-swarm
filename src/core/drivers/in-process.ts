@@ -211,11 +211,16 @@ function buildAgentToolSchemas(readOnly: boolean, includeSwarmTools: boolean): T
     },
   ]
 
+  const isWin = process.platform === 'win32'
+  const shellHint = isWin
+    ? 'Runs in Windows cmd.exe (do NOT use POSIX `ls`/`pwd`; use `dir`/`cd`/`python`/native commands; put any temporary files in %TEMP%, NEVER in forbidden project directories).'
+    : 'Runs in POSIX sh (put any temporary files in /tmp, NEVER in forbidden project directories).'
+
   if (!readOnly) {
     tools.push(
       {
         name: 'write_file',
-        description: 'Create or overwrite a UTF-8 file inside your isolated workspace directory.',
+        description: 'Create or overwrite a UTF-8 file inside your assigned workspace directory.',
         parameters: {
           type: 'object',
           properties: {
@@ -227,7 +232,8 @@ function buildAgentToolSchemas(readOnly: boolean, includeSwarmTools: boolean): T
       },
       {
         name: 'edit_file',
-        description: 'Replace an exact target snippet inside an existing workspace file.',
+        description:
+          'Replace an exact target snippet inside an existing workspace file. Prefer incremental edit_file patches over rewriting large files (>300 lines) with write_file.',
         parameters: {
           type: 'object',
           properties: {
@@ -238,19 +244,23 @@ function buildAgentToolSchemas(readOnly: boolean, includeSwarmTools: boolean): T
           required: ['path', 'target', 'replacement'],
         },
       },
-      {
-        name: 'run_command',
-        description: 'Execute a short verification shell command (e.g. node --check, node --test, git status) inside your workspace.',
-        parameters: {
-          type: 'object',
-          properties: {
-            command: { type: 'string', description: 'Shell command to execute' },
-          },
-          required: ['command'],
-        },
-      },
     )
   }
+
+  tools.push({
+    name: 'run_command',
+    description: readOnly
+      ? `Execute a read-only verification/test shell command (e.g. test runner, linter, git status/diff, app verifier) inside your workspace. ${shellHint}`
+      : `Execute a verification or build shell command (e.g. node --check, test suite, git status) inside your workspace. ${shellHint}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        command: { type: 'string', description: 'Shell command to execute' },
+        timeoutSec: { type: 'number', description: 'Optional timeout in seconds (default 180, max 300)' },
+      },
+      required: ['command'],
+    },
+  })
 
   if (includeSwarmTools) {
     tools.push(
@@ -323,6 +333,10 @@ function buildAgentToolSchemas(readOnly: boolean, includeSwarmTools: boolean): T
             handoff: { type: 'string', description: 'Concise handoff summary for respawn' },
             escalate: { type: 'boolean', description: 'Escalate model tier on model switch or respawn' },
             reason: { type: 'string', description: 'Reason for retro or model switch' },
+            plan: {
+              type: 'object',
+              description: 'Structured plan payload for action="plan" ({ goal, groups: [{ id, title, status, owners, summary }] })',
+            },
           },
           required: ['action'],
         },
@@ -361,7 +375,14 @@ async function executeLocalAgentTool(
 
     if (name === 'write_file') {
       if (readOnly) return { ok: false, output: 'Permission denied: readOnly member cannot write_file' }
-      const filePath = resolveWorkspacePath(req.cwd, String(args.path || ''))
+      const rawPath = String(args.path || '')
+      if (/^%[A-Z0-9_]+%/i.test(rawPath) || /^\$[A-Z0-9_]+/i.test(rawPath)) {
+        return {
+          ok: false,
+          output: `Do not pass unexpanded env var path "${rawPath}" to write_file (write_file is jailed inside the workspace); use run_command for OS temp files.`,
+        }
+      }
+      const filePath = resolveWorkspacePath(req.cwd, rawPath)
       mkdirSync(path.dirname(filePath), { recursive: true })
       const content = String(args.content ?? '')
       writeFileSync(filePath, content, 'utf8')
@@ -370,8 +391,12 @@ async function executeLocalAgentTool(
 
     if (name === 'edit_file') {
       if (readOnly) return { ok: false, output: 'Permission denied: readOnly member cannot edit_file' }
-      const filePath = resolveWorkspacePath(req.cwd, String(args.path || ''))
-      if (!existsSync(filePath)) return { ok: false, output: `File not found: ${String(args.path)}` }
+      const rawPath = String(args.path || '')
+      if (/^%[A-Z0-9_]+%/i.test(rawPath) || /^\$[A-Z0-9_]+/i.test(rawPath)) {
+        return { ok: false, output: `Do not pass unexpanded env var path "${rawPath}" to edit_file.` }
+      }
+      const filePath = resolveWorkspacePath(req.cwd, rawPath)
+      if (!existsSync(filePath)) return { ok: false, output: `File not found: ${rawPath}` }
       const raw = readFileSync(filePath, 'utf8')
       const target = String(args.target ?? '')
       if (!target || !raw.includes(target)) {
@@ -383,28 +408,77 @@ async function executeLocalAgentTool(
     }
 
     if (name === 'run_command') {
-      if (readOnly) return { ok: false, output: 'Permission denied: readOnly member cannot run_command' }
       const cmd = String(args.command || '').trim()
       if (!cmd) return { ok: false, output: 'Empty command' }
-      const { stdout, stderr } = await execAsync(cmd, {
-        cwd: req.cwd,
-        timeout: 30_000,
-        maxBuffer: 1024 * 1024,
-        windowsHide: true,
-      })
-      const combined = [stdout.trim(), stderr.trim()].filter(Boolean).join('\n--- stderr ---\n')
-      return { ok: true, output: (combined || '(exit 0, no output)').slice(0, 6000) }
+      if (
+        readOnly &&
+        /\b(?:git\s+(?:commit|push|reset|checkout|clean|rebase|merge|add|rm|apply|stash)|rm\s+-|del\s+|erase\s+|rmdir\s+|rd\s+|mv\s+|move\s+|remove-item|set-content|out-file)\b/i.test(
+          cmd,
+        )
+      ) {
+        return { ok: false, output: 'Permission denied: readOnly verifier cannot run mutating commands' }
+      }
+      const timeoutMs = Math.min(300_000, Math.max(15_000, Number(args.timeoutSec || 180) * 1000))
+      try {
+        const { stdout, stderr } = await execAsync(cmd, {
+          cwd: req.cwd,
+          timeout: timeoutMs,
+          maxBuffer: 4 * 1024 * 1024,
+          windowsHide: true,
+        })
+        const combined = [stdout.trim(), stderr.trim()].filter(Boolean).join('\n--- stderr ---\n')
+        return { ok: true, output: (combined || '(exit 0, no output)').slice(0, 10_000) }
+      } catch (cmdErr) {
+        const e = cmdErr as Error & { stdout?: string; stderr?: string; code?: number | string; killed?: boolean; signal?: string }
+        const header = e.killed
+          ? `[TIMED OUT after ${Math.round(timeoutMs / 1000)}s${e.signal ? ` (${e.signal})` : ''}] ${cmd}`
+          : `[EXIT ${e.code ?? 'error'}] ${e.message?.split(/\r?\n/)[0] || cmd}`
+        const out = String(e.stdout || '').trim()
+        const errOut = String(e.stderr || '').trim()
+        const parts = [header]
+        if (out) parts.push(`--- stdout ---\n${out.slice(-5000)}`)
+        if (errOut) parts.push(`--- stderr ---\n${errOut.slice(-3000)}`)
+        return { ok: false, output: parts.join('\n').slice(0, 10_000) }
+      }
     }
 
     if ((name === 'board_post' || name === 'board_read' || name === 'swarm_control' || name === 'swarm_park') && req.executeSwarmTool) {
       const res = await req.executeSwarmTool(name, args)
-      return { ok: true, output: JSON.stringify(res).slice(0, 4000) }
+      return { ok: true, output: JSON.stringify(res).slice(0, 12_000) }
     }
 
     return { ok: false, output: `Unknown tool: ${name}` }
   } catch (err) {
     return { ok: false, output: err instanceof Error ? err.message : String(err) }
   }
+}
+
+function trimRollingMessages(
+  api: 'anthropic-messages' | 'openai-completions',
+  messages: Array<Record<string, unknown>>,
+  maxMessages = 48,
+): Array<Record<string, unknown>> {
+  // Strip historical reasoning_content from older turns before starting a new user turn (DeepSeek multi-turn spec + saves tokens)
+  const sanitized = messages.map((m) => {
+    if (api === 'openai-completions' && m.role === 'assistant' && 'reasoning_content' in m) {
+      const copy = { ...m }
+      delete copy.reasoning_content
+      return copy
+    }
+    return m
+  })
+  if (sanitized.length <= maxMessages) return sanitized
+
+  const first = sanitized[0]!
+  let start = Math.max(1, sanitized.length - (maxMessages - 1))
+  if (api === 'anthropic-messages') {
+    // Keep messages[0] (user) followed directly by an assistant message to preserve strict user/assistant alternation
+    while (start < sanitized.length && sanitized[start]!.role !== 'assistant') start += 1
+  } else {
+    // Never start the retained suffix on an orphaned `role: "tool"` message
+    while (start < sanitized.length && sanitized[start]!.role === 'tool') start += 1
+  }
+  return [first, ...sanitized.slice(start)]
 }
 
 export class DshInProcessDriver implements SwarmExecutionDriver {
@@ -418,17 +492,24 @@ export class DshInProcessDriver implements SwarmExecutionDriver {
   private readonly secrets: SwarmSecretStore
   private readonly bridge: DshRuntimeHostBridge
   private readonly fetchFn: typeof fetch
+  private readonly maxToolSteps: number
+  private readonly chatHistory = new Map<
+    string,
+    { sessionId: string; api: 'anthropic-messages' | 'openai-completions'; messages: Array<Record<string, unknown>> }
+  >()
 
   constructor(options: {
     getProviders: () => ConfiguredProvider[]
     secrets: SwarmSecretStore
     bridge?: DshRuntimeHostBridge
     fetchFn?: typeof fetch
+    maxToolSteps?: number
   }) {
     this.getProviders = options.getProviders
     this.secrets = options.secrets
     this.bridge = options.bridge ?? {}
     this.fetchFn = options.fetchFn ?? fetch
+    this.maxToolSteps = Math.max(2, options.maxToolSteps ?? 44)
   }
 
   async detect(): Promise<PilotDetectionStatus> {
@@ -599,14 +680,30 @@ export class DshInProcessDriver implements SwarmExecutionDriver {
   ): Promise<DriverTurnResult> {
     const cleanBase = baseUrl.replace(/\/+$/, '')
     const sessionId = req.sessionId ?? `inproc-${randomUUID().slice(0, 8)}`
+    const memberKey = `${req.swarmId}:${req.memberName}`
     const enableTools = Boolean(req.executeSwarmTool) && api !== 'openai-responses'
     const toolSchemas = enableTools ? buildAgentToolSchemas(req.capability === 'readOnly', Boolean(req.executeSwarmTool)) : []
-    const maxSteps = enableTools ? 12 : 1
+    const maxSteps = enableTools ? this.maxToolSteps : 1
+    const nudgeStep = maxSteps >= 12 ? maxSteps - 6 : -1
+    const useLiveTimeout = this.fetchFn === fetch
+    const fetchWithTransientRetry = async (url: string, init: RequestInit): Promise<Response> => {
+      try {
+        return await this.fetchFn(url, init)
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e)
+        if (useLiveTimeout && /fetch failed|ECONNRESET|socket|other side closed/i.test(msg)) {
+          await new Promise((r) => setTimeout(r, 1500))
+          return await this.fetchFn(url, { ...init, signal: AbortSignal.timeout(180_000) })
+        }
+        throw e
+      }
+    }
 
     let totalInputTokens = 0
     let totalOutputTokens = 0
     let totalCacheReadTokens = 0
     const finalOutputs: string[] = []
+    let truncatedByStepLimit = false
 
     const isEventStream = (resp: Response): boolean => {
       const ct = (resp.headers?.get?.('content-type') ?? '').toLowerCase()
@@ -615,12 +712,22 @@ export class DshInProcessDriver implements SwarmExecutionDriver {
 
     // ---- 1. Anthropic Messages API (Multi-Turn Streaming CoT + Tool Loop!) ----
     if (api === 'anthropic-messages') {
-      const messages: Array<Record<string, unknown>> = [{ role: 'user', content: req.prompt }]
+      const prev = this.chatHistory.get(memberKey)
+      const messages: Array<Record<string, unknown>> =
+        prev && prev.sessionId === sessionId && prev.api === 'anthropic-messages'
+          ? trimRollingMessages('anthropic-messages', prev.messages)
+          : []
+      if (messages.length > 0 && messages[messages.length - 1]!.role === 'user') {
+        messages.push({ role: 'assistant', content: [{ type: 'text', text: '(上一轮工具调用已完成)' }] })
+      }
+      messages.push({ role: 'user', content: req.prompt })
       const anthropicTools = toolSchemas.map((t) => ({
         name: t.name,
         description: t.description,
         input_schema: t.parameters,
       }))
+      let anthropicMaxTokens = 32768
+      let lengthRetries = 0
 
       for (let step = 0; step < maxSteps; step += 1) {
         const turnTag = `${randomUUID().slice(0, 5)}-s${step}`
@@ -628,6 +735,7 @@ export class DshInProcessDriver implements SwarmExecutionDriver {
         let thoughtStartAt = 0
         let assistantStreamId: string | null = null
         let assistantStartAt = 0
+        let stopReason: string | null = null
         const stepTextChunks: string[] = []
         const completedTools: Array<{ id: string; name: string; input: Record<string, unknown>; rawInput: string }> = []
 
@@ -695,15 +803,18 @@ export class DshInProcessDriver implements SwarmExecutionDriver {
           }
         }
 
-        const bodyObj: Record<string, unknown> = {
-          model: req.modelId,
-          max_tokens: 8192,
-          stream: true,
-          messages,
+        const buildAnthropicBody = (maxTok: number) => {
+          const obj: Record<string, unknown> = {
+            model: req.modelId,
+            max_tokens: maxTok,
+            stream: true,
+            messages,
+          }
+          if (anthropicTools.length > 0) obj.tools = anthropicTools
+          return obj
         }
-        if (anthropicTools.length > 0) bodyObj.tools = anthropicTools
 
-        const resp = await this.fetchFn(`${cleanBase.replace(/\/v1$/, '')}/v1/messages`, {
+        let resp = await fetchWithTransientRetry(`${cleanBase.replace(/\/v1$/, '')}/v1/messages`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -711,8 +822,23 @@ export class DshInProcessDriver implements SwarmExecutionDriver {
             'x-api-key': apiKey,
             'anthropic-version': '2023-06-01',
           },
-          body: JSON.stringify(bodyObj),
+          body: JSON.stringify(buildAnthropicBody(anthropicMaxTokens)),
+          ...(useLiveTimeout ? { signal: AbortSignal.timeout(180_000) } : {}),
         })
+        if (resp.status === 400 && anthropicMaxTokens > 16384) {
+          anthropicMaxTokens = 16384
+          resp = await this.fetchFn(`${cleanBase.replace(/\/v1$/, '')}/v1/messages`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Accept: 'text/event-stream, application/json',
+              'x-api-key': apiKey,
+              'anthropic-version': '2023-06-01',
+            },
+            body: JSON.stringify(buildAnthropicBody(anthropicMaxTokens)),
+            ...(useLiveTimeout ? { signal: AbortSignal.timeout(180_000) } : {}),
+          })
+        }
         if (!resp.ok) throw new Error(`Anthropic API HTTP ${resp.status}: ${await resp.text()}`)
 
         if (isEventStream(resp) && resp.body) {
@@ -726,14 +852,15 @@ export class DshInProcessDriver implements SwarmExecutionDriver {
                 message?: { usage?: { input_tokens?: number; cache_read_input_tokens?: number } }
                 usage?: { output_tokens?: number }
                 content_block?: { type?: string; id?: string; name?: string; thinking?: string; text?: string }
-                delta?: { type?: string; thinking?: string; text?: string; partial_json?: string }
+                delta?: { type?: string; thinking?: string; text?: string; partial_json?: string; stop_reason?: string }
               }
               const t = ev.type ?? evType
               if (t === 'message_start' && ev.message?.usage) {
                 totalInputTokens += ev.message.usage.input_tokens ?? 0
                 totalCacheReadTokens += ev.message.usage.cache_read_input_tokens ?? 0
-              } else if (t === 'message_delta' && ev.usage) {
-                totalOutputTokens += ev.usage.output_tokens ?? 0
+              } else if (t === 'message_delta') {
+                if (ev.usage) totalOutputTokens += ev.usage.output_tokens ?? 0
+                if (ev.delta?.stop_reason) stopReason = ev.delta.stop_reason
               } else if (t === 'content_block_start' && ev.content_block) {
                 if (ev.content_block.type === 'thinking' && ev.content_block.thinking) {
                   emitThoughtDelta(ev.content_block.thinking)
@@ -816,7 +943,20 @@ export class DshInProcessDriver implements SwarmExecutionDriver {
 
         const stepText = stepTextChunks.join('').trim()
         if (stepText) finalOutputs.push(stepText)
-        if (!enableTools || completedTools.length === 0) break
+        if (enableTools && completedTools.length === 0 && !stepText && stopReason === 'max_tokens' && lengthRetries < 2) {
+          lengthRetries += 1
+          messages.push({ role: 'assistant', content: [{ type: 'text', text: '(思考过长被 max_tokens 截断)' }] })
+          messages.push({
+            role: 'user',
+            content:
+              '[系统提醒] 上一步思考过长触发 max_tokens 截断、未能发出工具调用。请大幅精简思考，立刻调用 edit_file 分块修改目标文件（避免在思考中逐行草拟整份代码），完成验证后 board_post 并 swarm_park！',
+          })
+          continue
+        }
+        if (!enableTools || completedTools.length === 0) {
+          if (stepText) messages.push({ role: 'assistant', content: [{ type: 'text', text: stepText }] })
+          break
+        }
 
         // Execute tools locally and continue Anthropic conversation
         const assistantBlocks: Array<Record<string, unknown>> = []
@@ -847,9 +987,22 @@ export class DshInProcessDriver implements SwarmExecutionDriver {
             ...(result.ok ? {} : { is_error: true }),
           })
         }
+        if (!parked && step === nudgeStep) {
+          toolResults.push({
+            type: 'text',
+            text: '[Swarm 步数提醒] 本轮剩余工具步数不多，请立刻停止纯探索，立即执行派发小队/修改目标文件/验证命令，并调用 board_post 与 swarm_park！',
+          })
+        }
         messages.push({ role: 'user', content: toolResults })
         if (parked) break
+        if (step === maxSteps - 1) truncatedByStepLimit = true
       }
+
+      this.chatHistory.set(memberKey, {
+        sessionId,
+        api: 'anthropic-messages',
+        messages: trimRollingMessages('anthropic-messages', messages),
+      })
 
       return {
         ok: true,
@@ -859,6 +1012,7 @@ export class DshInProcessDriver implements SwarmExecutionDriver {
         outputTokens: totalOutputTokens,
         cacheReadTokens: totalCacheReadTokens,
         durationMs: Math.max(1, Date.now() - t0),
+        truncatedByStepLimit,
       }
     }
 
@@ -868,7 +1022,11 @@ export class DshInProcessDriver implements SwarmExecutionDriver {
       type: 'function',
       function: { name: t.name, description: t.description, parameters: t.parameters },
     }))
-    const messages: Array<Record<string, unknown>> = [{ role: 'user', content: req.prompt }]
+    const prevOai = this.chatHistory.get(memberKey)
+    const messages: Array<Record<string, unknown>> =
+      api === 'openai-completions' && prevOai && prevOai.sessionId === sessionId && prevOai.api === 'openai-completions'
+        ? [...trimRollingMessages('openai-completions', prevOai.messages), { role: 'user', content: req.prompt }]
+        : [{ role: 'user', content: req.prompt }]
     let allowToolsParam = oaiTools.length > 0
 
     for (let step = 0; step < maxSteps; step += 1) {
@@ -957,7 +1115,7 @@ export class DshInProcessDriver implements SwarmExecutionDriver {
               ...(withTools ? { tools: oaiTools, tool_choice: 'auto' } : {}),
             }
 
-      let resp = await this.fetchFn(endpoint, {
+      let resp = await fetchWithTransientRetry(endpoint, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -965,6 +1123,7 @@ export class DshInProcessDriver implements SwarmExecutionDriver {
           Authorization: `Bearer ${apiKey}`,
         },
         body: JSON.stringify(buildPayload(allowToolsParam)),
+        ...(useLiveTimeout ? { signal: AbortSignal.timeout(150_000) } : {}),
       })
 
       // Graceful downgrade if an OpenAI-compatible gateway rejects `tools` or `stream_options`
@@ -978,6 +1137,7 @@ export class DshInProcessDriver implements SwarmExecutionDriver {
             Authorization: `Bearer ${apiKey}`,
           },
           body: JSON.stringify({ model: req.modelId, messages, stream: true }),
+          ...(useLiveTimeout ? { signal: AbortSignal.timeout(150_000) } : {}),
         })
       }
 
@@ -1120,7 +1280,10 @@ export class DshInProcessDriver implements SwarmExecutionDriver {
         })
       }
 
-      if (!enableTools || orderedTools.length === 0) break
+      if (!enableTools || orderedTools.length === 0) {
+        if (stepText) messages.push({ role: 'assistant', content: stepText })
+        break
+      }
 
       // Append assistant message with tool_calls (preserving reasoning_content for DeepSeek R1/V4 multi-turn!)
       const assistantMsg: Record<string, unknown> = {
@@ -1141,12 +1304,17 @@ export class DshInProcessDriver implements SwarmExecutionDriver {
       for (const tc of orderedTools) {
         const toolT0 = Date.now()
         let parsedArgs: Record<string, unknown> = {}
-        try {
-          parsedArgs = tc.args ? (JSON.parse(tc.args) as Record<string, unknown>) : {}
-        } catch {
-          parsedArgs = {}
+        let parseError: string | null = null
+        if (tc.args) {
+          try {
+            parsedArgs = JSON.parse(tc.args) as Record<string, unknown>
+          } catch (e) {
+            parseError = `Invalid JSON arguments for ${tc.name}: ${e instanceof Error ? e.message : String(e)}`
+          }
         }
-        const result = await executeLocalAgentTool(req, tc.name, parsedArgs)
+        const result = parseError
+          ? { ok: false, output: parseError }
+          : await executeLocalAgentTool(req, tc.name, parsedArgs)
         if (tc.name === 'swarm_park') parked = true
         req.onEvent?.({
           kind: 'tool_result',
@@ -1162,7 +1330,23 @@ export class DshInProcessDriver implements SwarmExecutionDriver {
           content: result.output,
         })
       }
+      if (!parked && step === nudgeStep) {
+        messages.push({
+          role: 'user',
+          content:
+            '[Swarm 步数提醒] 本轮剩余工具步数不多，请立刻停止纯探索，立即执行派发小队/修改目标文件/验证命令，并调用 board_post 与 swarm_park！',
+        })
+      }
       if (parked) break
+      if (step === maxSteps - 1) truncatedByStepLimit = true
+    }
+
+    if (api === 'openai-completions') {
+      this.chatHistory.set(memberKey, {
+        sessionId,
+        api: 'openai-completions',
+        messages: trimRollingMessages('openai-completions', messages),
+      })
     }
 
     return {
@@ -1173,6 +1357,7 @@ export class DshInProcessDriver implements SwarmExecutionDriver {
       outputTokens: totalOutputTokens,
       cacheReadTokens: totalCacheReadTokens,
       durationMs: Math.max(1, Date.now() - t0),
+      truncatedByStepLimit,
     }
   }
 
@@ -1180,8 +1365,8 @@ export class DshInProcessDriver implements SwarmExecutionDriver {
     // In-process continuable agents hold 0 OS subprocesses; nothing to evict!
   }
 
-  async stop(): Promise<void> {
-    // Managed cleanly by DSH session lifecycle
+  async stop(swarmId: string, memberName: string): Promise<void> {
+    this.chatHistory.delete(`${swarmId}:${memberName}`)
   }
 
   activeSubprocessCount(): number {

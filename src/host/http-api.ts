@@ -164,29 +164,6 @@ export function createSwarmHttpHandler(options: {
         return
       }
 
-      if (method === 'GET' && pathname === '/acp-custom') {
-        sendJson(res, 200, { customAcp: service.getCustomAcpConfig() })
-        return
-      }
-
-      if (method === 'POST' && pathname === '/acp-custom') {
-        const body = await readJsonBody(req)
-        const saved = service.saveCustomAcpConfig(
-          body.command
-            ? {
-                enabled: body.enabled !== false,
-                displayName: String(body.displayName ?? 'Custom ACP Agent'),
-                command: String(body.command ?? ''),
-                args: Array.isArray(body.args) ? body.args.map(String) : [],
-                models: Array.isArray(body.models) ? body.models.map(String) : ['default'],
-                readOnlySupported: body.readOnlySupported !== false,
-              }
-            : null,
-        )
-        sendJson(res, 200, { customAcp: saved })
-        return
-      }
-
       if (method === 'GET' && pathname === '/providers/patch') {
         const yaml = renderDshPiAiPatchYaml(service.store.listProviders())
         res.writeHead(200, { 'Content-Type': 'text/yaml; charset=utf-8', 'Cache-Control': 'no-store' })
@@ -331,11 +308,20 @@ export function createSwarmHttpHandler(options: {
         }
       }
 
-      const memMatch = pathname.match(/^\/swarms\/([^/]+)\/members\/([^/]+)\/(kill|model|respawn|transcript|approval|message)$/)
+      const memMatch = pathname.match(/^\/swarms\/([^/]+)\/members\/([^/]+)\/(kill|model|respawn|retry|transcript|approval|message)$/)
       if (memMatch) {
         const swarmId = decodeURIComponent(memMatch[1]!)
         const name = decodeURIComponent(memMatch[2]!)
         const op = memMatch[3]!
+        if (method === 'POST' && op === 'retry') {
+          const body = await readJsonBody(req)
+          const member = await service.retryMember(swarmId, name, {
+            failover: body.failover === true,
+            reason: typeof body.reason === 'string' ? body.reason : undefined,
+          })
+          sendJson(res, 200, { member })
+          return
+        }
         if (op === 'transcript' && method === 'GET') {
           const afterId = Number(url.searchParams.get('afterId') || '0') || 0
           const limit = Number(url.searchParams.get('limit') || '150') || 150

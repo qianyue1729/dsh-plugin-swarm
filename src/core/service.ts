@@ -13,7 +13,6 @@ import {
   SWARM_EXEC_CHANNEL,
   SWARM_MAIN_CHANNEL,
   type ConfiguredProvider,
-  type CustomAcpConfig,
   type PilotDetectionStatus,
   type SwarmBackendKind,
   type SwarmCapability,
@@ -61,6 +60,8 @@ export interface SwarmServiceOptions {
   }) => void | Promise<void>
   /** When `'ask'`, external ACP write/shell requests pause the member in `awaiting` until Dashboard Approve/Deny. */
   approvalMode?: 'auto' | 'ask'
+  /** Optional check reporting whether a DSH host chat session is currently live in memory (required for ctx.subagents spawn). */
+  hasLiveHostSession?: (sessionId: string) => boolean
 }
 
 const MENTION_RE = /@([a-zA-Z0-9_-]{2,40})/g
@@ -77,8 +78,10 @@ export function parseMentions(text: string): string[] {
 }
 
 export function parseTags(text: string): string[] {
+  // Strip fenced code blocks and inline backtick code spans so instructional references like "`[done]`" never trigger reflexes
+  const stripped = text.replace(/```[\s\S]*?```/g, ' ').replace(/`[^`\r\n]*`/g, ' ')
   const out = new Set<string>()
-  for (const m of text.matchAll(TAG_RE)) {
+  for (const m of stripped.matchAll(TAG_RE)) {
     if (m[1]) out.add(m[1].toLowerCase())
   }
   return [...out]
@@ -90,6 +93,9 @@ export function parseScreenshot(text: string): { path: string | null; caption: s
   return { path: m[1]?.trim() || null, caption: m[2]?.trim() || null }
 }
 
+const TRANSPORT_FAILOVER_RE =
+  /oauth2\.googleapis\.com|UNEXPECTED_EOF|SSLEOFError|ECONNREFUSED|ETIMEDOUT|TLS 异常|Antigravity ACP .*超时|Antigravity ACP exited|Internal error.*代理|Cannot read properties of undefined|subagents.*not mounted|Turn execution failed|ZCode CLI exited|^error:\s*\{/i
+
 export class SwarmService {
   readonly store: SwarmStore
   readonly workspaces: SwarmWorkspaceManager
@@ -100,6 +106,7 @@ export class SwarmService {
   private readonly listeners = new Set<(ev: SwarmSseEvent) => void>()
   private readonly hibernateTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly runningTurns = new Set<string>()
+  private readonly degradedBackends = new Map<SwarmBackendKind, number>()
   private readonly pendingApprovals = new Map<
     string,
     { approval: SwarmPendingApproval; resolve: (decision: 'allow' | 'deny') => void }
@@ -132,6 +139,7 @@ export class SwarmService {
   private readonly internalApiUrl: () => string | null
   private readonly onCoordinatorWake?: SwarmServiceOptions['onCoordinatorWake']
   private readonly approvalMode: 'auto' | 'ask'
+  private readonly hasLiveHostSession?: (sessionId: string) => boolean
   readonly internalAuthToken: string
 
   private catalogCache: { snapshot: SwarmCatalogSnapshot; expiresAt: number } | null = null
@@ -148,6 +156,7 @@ export class SwarmService {
     this.internalApiUrl = options.internalApiUrl ?? (() => null)
     this.onCoordinatorWake = options.onCoordinatorWake
     this.approvalMode = options.approvalMode ?? 'auto'
+    this.hasLiveHostSession = options.hasLiveHostSession
     this.internalAuthToken = options.internalAuthToken ?? randomUUID()
   }
 
@@ -251,21 +260,88 @@ export class SwarmService {
     return saved
   }
 
-  getCustomAcpConfig(): CustomAcpConfig | null {
-    const driver = this.drivers.get('custom-acp') as { getConfig?: () => CustomAcpConfig | null } | undefined
-    return driver?.getConfig?.() ?? null
+  markBackendDegraded(backend: SwarmBackendKind, ttlMs = 15 * 60_000): void {
+    this.degradedBackends.set(backend, Date.now() + ttlMs)
   }
 
-  saveCustomAcpConfig(cfg: CustomAcpConfig | null): CustomAcpConfig | null {
-    const driver = this.drivers.get('custom-acp') as { saveConfig?: (c: CustomAcpConfig | null) => CustomAcpConfig | null } | undefined
-    if (!driver?.saveConfig) throw new Error('Custom ACP driver is not registered')
-    const saved = driver.saveConfig(cfg)
-    this.invalidateCatalogCache()
-    return saved
+  isBackendDegraded(backend: SwarmBackendKind): boolean {
+    const until = this.degradedBackends.get(backend)
+    if (!until) return false
+    if (Date.now() >= until) {
+      this.degradedBackends.delete(backend)
+      return false
+    }
+    return true
+  }
+
+  private configuredProviderKeys(): Set<string> {
+    const configuredProviders = this.store.listProviders().filter((p) => p.enabled)
+    return new Set(configuredProviders.filter((p) => Boolean(this.secrets.get(p.id, p.apiKeyEnv))).map((p) => p.id))
+  }
+
+  private pickHealthyFallbackModel(
+    catalog: SwarmCatalogSnapshot,
+    exclude: { backend?: SwarmBackendKind; providerId?: string; target?: string },
+    role: SwarmMemberRole,
+    swarmId?: string,
+  ): SwarmModelOption | null {
+    const allowedSet =
+      catalog.routingPolicy?.allowedBackends && catalog.routingPolicy.allowedBackends.length > 0
+        ? new Set(catalog.routingPolicy.allowedBackends)
+        : null
+    const configuredWithKey = this.configuredProviderKeys()
+
+    const candidates = catalog.models.filter(
+      (m) =>
+        (!exclude.backend || m.backend !== exclude.backend) &&
+        (!exclude.providerId || !(m.backend === 'dsh-in-process' && m.providerId === exclude.providerId)) &&
+        (!exclude.target || m.target !== exclude.target) &&
+        // Never failover onto a DSH host-only subagent provider that lacks a direct Coding Plan API key
+        (m.backend !== 'dsh-in-process' || configuredWithKey.has(m.providerId)) &&
+        !this.isBackendDegraded(m.backend) &&
+        (!allowedSet || allowedSet.has(m.backend)) &&
+        !this.router.isTargetQuotaExhausted(m.target) &&
+        m.quota.state !== 'exhausted',
+    )
+    if (candidates.length === 0) return null
+
+    const tierRank = (tier: string) =>
+      tier === 'architect' ? 4 : tier === 'reasoning' ? 3 : tier === 'balanced' ? 2 : tier === 'vision_qa' ? 2 : 1
+
+    const flagshipBonus = (m: SwarmModelOption) =>
+      /glm-5\.4|deepseek-v4-pro|claude-(opus|fable)-5|gpt-6\.2-astra|kimi-k3\.1|qwen4-max/i.test(m.modelId) ? 2 : 0
+
+    // Spread concurrent members across distinct healthy models when multiple Coding Plan models are available
+    const activeByModel = new Map<string, number>()
+    if (swarmId) {
+      for (const m of this.store.listMembers(swarmId)) {
+        if (m.state === 'working' || m.state === 'waiting') {
+          const k = `${m.backend}::${m.providerId}::${m.modelId}`
+          activeByModel.set(k, (activeByModel.get(k) ?? 0) + 1)
+        }
+      }
+    }
+
+    const score = (m: SwarmModelOption) => {
+      const loadPenalty = (activeByModel.get(m.target) ?? 0) * (role === 'worker' || role === 'verifier' ? 1.5 : 0.4)
+      return tierRank(m.profile.tier) + flagshipBonus(m) - loadPenalty
+    }
+
+    // Strongly prefer configured in-process direct-API Coding Plan models (full 44-step tool loop + streaming CoT!)
+    const inProcReady = candidates
+      .filter((m) => m.backend === 'dsh-in-process' && configuredWithKey.has(m.providerId))
+      .sort((a, b) => score(b) - score(a))
+    if (inProcReady.length > 0) return inProcReady[0]!
+
+    const sorted = [...candidates].sort((a, b) => score(b) - score(a))
+    return sorted[0] ?? null
   }
 
   async getCatalog(forceRefresh = false): Promise<SwarmCatalogSnapshot> {
     const now = Date.now()
+    if (forceRefresh) {
+      this.degradedBackends.clear()
+    }
     if (!forceRefresh && this.catalogCache && this.catalogCache.expiresAt > now) {
       return this.catalogCache.snapshot
     }
@@ -283,7 +359,6 @@ export class SwarmService {
       models,
       routerStatus: this.router.status(),
       routingPolicy: this.getRoutingPolicy(),
-      customAcp: this.getCustomAcpConfig(),
     }
     this.catalogCache = { snapshot, expiresAt: now + 20_000 }
     return snapshot
@@ -399,6 +474,7 @@ export class SwarmService {
     const title = (input.title?.trim() || input.task.trim().slice(0, 42) || 'Swarm Session').replace(/\r?\n/g, ' ')
     const now = Date.now()
 
+    // Resolve L0 Coordinator model BEFORE creating the swarm row so an invalid explicit `--model` fails cleanly
     const policy = this.getRoutingPolicy()
     let coordBackend: SwarmBackendKind = input.coordinatorBackend ?? 'dsh-in-process'
     let coordProvider = input.coordinatorProviderId ?? 'deepseek'
@@ -482,6 +558,7 @@ export class SwarmService {
       squadId: null,
       channels: [SWARM_MAIN_CHANNEL, SWARM_EXEC_CHANNEL],
       workspace: coordWs,
+      // External / autonomous coordinator drivers own their own session ID; never pass DSH chat's UUID to ACP loadSession!
       sessionId: isAutonomous ? null : (input.rootSessionId ?? null),
       cursorSeq: 0,
       pendingWake: false,
@@ -543,15 +620,35 @@ export class SwarmService {
       }
     }
     const policy = this.getRoutingPolicy()
-    const pinnedTarget =
+    const rawPinnedTarget =
       input.role === 'squad_lead'
         ? (policy.squadLeadTarget ?? null)
         : input.role === 'coordinator'
           ? (policy.coordinatorTarget ?? null)
           : null
+
+    // Skip temporarily degraded backends (e.g. proxy TLS outage) AND skip DSH host-only subagent models
+    // whenever the swarm has no live host chat session (`ctx.agents.get(rootSessionId)` is undefined).
+    const snap = this.getSnapshot(input.swarmId)
+    const configuredWithKey = this.configuredProviderKeys()
+    const hostSessionLive = Boolean(
+      snap?.rootSessionId && (!this.hasLiveHostSession || this.hasLiveHostSession(snap.rootSessionId)),
+    )
+    const healthyModels = catalog.models.filter(
+      (m) =>
+        !this.isBackendDegraded(m.backend) &&
+        (hostSessionLive || m.backend !== 'dsh-in-process' || configuredWithKey.has(m.providerId)),
+    )
+    const candidateModels = healthyModels.length > 0 ? healthyModels : catalog.models
+    const pinnedBackend = rawPinnedTarget?.includes('::') ? (rawPinnedTarget.split('::')[0] as SwarmBackendKind) : null
+    const pinnedTarget =
+      rawPinnedTarget && pinnedBackend && this.isBackendDegraded(pinnedBackend) && healthyModels.length > 0
+        ? null
+        : rawPinnedTarget
+
     const decision = await this.router.route({
       task: input.task,
-      models: catalog.models,
+      models: candidateModels,
       role: input.role,
       requiresVision: input.requiresVision,
       estimatedFiles: input.estimatedFiles,
@@ -602,7 +699,8 @@ export class SwarmService {
 
     const channel = `squad-${cleanId}`
     const leadName = `mt-${cleanId}`
-    const wsMode: SwarmWorkspaceMode = input.workspace ?? 'share'
+    const taskForbidsGitCommit = /(?:严禁|禁止|不要|不得|切勿|do\s+not|don't|never)[^\n。；;]{0,24}git\s+commit/i.test(snap.task)
+    const wsMode: SwarmWorkspaceMode = taskForbidsGitCommit ? 'inherit' : (input.workspace ?? 'share')
     const branchName = wsMode === 'share' ? `swarm/squad-${cleanId}` : null
 
     const resolved = await this.resolveModelTarget({
@@ -734,7 +832,10 @@ export class SwarmService {
     const squad = input.squadId ? this.store.getSquad(input.swarmId, input.squadId) : null
     const role: SwarmMemberRole = input.role ?? (input.capability === 'readOnly' ? 'verifier' : 'worker')
     const capability: SwarmCapability = input.capability ?? (role === 'verifier' ? 'readOnly' : 'develop')
-    const wsMode: SwarmWorkspaceMode = input.workspace ?? (capability === 'readOnly' ? 'inherit' : 'share')
+    const taskForbidsGitCommit = /(?:严禁|禁止|不要|不得|切勿|do\s+not|don't|never)[^\n。；;]{0,24}git\s+commit/i.test(snap.task)
+    const wsMode: SwarmWorkspaceMode = taskForbidsGitCommit
+      ? 'inherit'
+      : (input.workspace ?? (capability === 'readOnly' ? 'inherit' : 'share'))
 
     const slices = input.tasks && input.tasks.length > 0 ? input.tasks : [null]
     const baseClean = input.name.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '-')
@@ -894,13 +995,14 @@ export class SwarmService {
 
     this.emit({ type: 'swarm.post', swarmId: input.swarmId, post })
 
-    // Neural Reflex: `[done]` from coordinator marks swarm completed
-    if (tags.includes('done') && (input.author === 'coordinator' || input.author === 'human')) {
+    // Neural Reflex: `[done]` from coordinator marks swarm completed (only when no other member is actively working)
+    const members = this.store.listMembers(input.swarmId)
+    const otherActiveWorkers = members.some((m) => m.name !== 'coordinator' && (m.state === 'working' || m.state === 'awaiting'))
+    if (tags.includes('done') && (input.author === 'human' || (input.author === 'coordinator' && !otherActiveWorkers))) {
       this.store.updateSwarmMeta(input.swarmId, { status: 'completed' })
     }
 
     // Determine wake recipients inside this channel
-    const members = this.store.listMembers(input.swarmId)
     const recipients = new Set<string>()
     for (const target of mentions) {
       if (target === 'all') {
@@ -908,13 +1010,13 @@ export class SwarmService {
           if (m.name !== input.author && m.state !== 'killed' && m.channels.includes(channel)) recipients.add(m.name)
         }
       } else {
-        const direct = members.find((m) => m.name.toLowerCase() === target && m.state !== 'killed')
+        const direct = members.find((m) => m.name.toLowerCase() === target && m.name !== input.author && m.state !== 'killed')
         if (direct && (direct.channels.includes(channel) || direct.role === 'coordinator')) {
           recipients.add(direct.name)
         } else {
-          // Mentioning a squad id wakes its squad lead
+          // Mentioning a squad id wakes its squad lead (never wake self)
           const sq = snap.squads.find((s) => s.id.toLowerCase() === target)
-          if (sq) recipients.add(sq.leadName)
+          if (sq && sq.leadName !== input.author) recipients.add(sq.leadName)
         }
       }
     }
@@ -1138,6 +1240,89 @@ export class SwarmService {
     this.emit({ type: 'swarm.member', swarmId: input.swarmId, member: next })
     this.emitSwarmSummary(input.swarmId)
     return next
+  }
+
+  async retryMember(
+    swarmId: string,
+    memberName: string,
+    opts?: { failover?: boolean; reason?: string; prompt?: string },
+  ): Promise<SwarmMember> {
+    const snap = this.getSnapshot(swarmId)
+    if (!snap) throw new Error(`Swarm not found: ${swarmId}`)
+    let member = this.store.getMember(swarmId, memberName)
+    if (!member) throw new Error(`Member not found: ${memberName}`)
+    if (this.runningTurns.has(`${swarmId}:${memberName}`)) return member
+
+    if (opts?.failover) {
+      const isHostOnlyInProc = member.backend === 'dsh-in-process' && !this.configuredProviderKeys().has(member.providerId)
+      if (!isHostOnlyInProc) {
+        this.degradedBackends.set(member.backend, Date.now() + 15 * 60_000)
+      }
+      const catalog = await this.getCatalog()
+      const currentTarget = `${member.backend}::${member.providerId}::${member.modelId}`
+      const fallback = this.pickHealthyFallbackModel(
+        catalog,
+        isHostOnlyInProc
+          ? { providerId: member.providerId, target: currentTarget }
+          : { backend: member.backend, target: currentTarget },
+        member.role,
+        swarmId,
+      )
+      if (fallback && fallback.target !== currentTarget) {
+        const prevLabel = member.modelLabel
+        const prevBackend = member.backend
+        member = await this.switchMemberModel({
+          swarmId,
+          name: memberName,
+          target: fallback.target,
+          failover: true,
+          reason: opts.reason || `续跑自动切换备用旗舰 (原通道 ${prevLabel} 不可达)`,
+        })
+        const notice = this.store.appendPost({
+          swarmId,
+          channel: memberName === 'coordinator' ? SWARM_EXEC_CHANNEL : member.channels[0] ?? SWARM_MAIN_CHANNEL,
+          author: 'swarm-monitor',
+          mentions: [],
+          tags: ['failover'],
+          text: `[failover] @${memberName} 已从不可达通道 **${prevLabel}** (${prevBackend}) 自动无缝切换至备用旗舰 **${member.modelLabel}** (${member.backend}) 并立即续跑任务！`,
+        })
+        this.emit({ type: 'swarm.post', swarmId, post: notice })
+      }
+    }
+
+    const cleared: SwarmMember = {
+      ...member,
+      state: 'waiting',
+      error: null,
+      quotaError: null,
+      lastActiveAt: Date.now(),
+    }
+    this.store.upsertMember(swarmId, cleared)
+    this.emit({ type: 'swarm.member', swarmId, member: cleared })
+
+    const customPrompt = opts?.prompt?.trim()
+    const prompt =
+      customPrompt ||
+      (memberName === 'coordinator'
+        ? buildCoordinatorPrompt(swarmId, snap.title, snap.task)
+        : member.role === 'squad_lead' && member.squadId
+          ? buildSquadLeadPrompt({
+              swarmTitle: snap.title,
+              lead: cleared,
+              squad: this.store.getSquad(swarmId, member.squadId)!,
+              upstreamMemory: snap.globalMemory,
+              maxSquadDepth: this.maxSquadDepth,
+            })
+          : buildWorkerPrompt({
+              swarmTitle: snap.title,
+              member: cleared,
+              brief: cleared.brief || snap.task,
+              squad: cleared.squadId ? this.store.getSquad(swarmId, cleared.squadId) : null,
+              squadMemory: '',
+            }))
+
+    void this.dispatchTurn(swarmId, memberName, prompt, Boolean(opts?.failover))
+    return cleared
   }
 
   triggerRetro(input: { swarmId: string; callerName?: string; squadId?: string; reason?: string }): SwarmPost {
@@ -1550,7 +1735,13 @@ export class SwarmService {
     await this.dispatchTurn(swarmId, memberName, wakePrompt)
   }
 
-  async dispatchTurn(swarmId: string, memberName: string, prompt: string, isFailoverRetry = false): Promise<void> {
+  async dispatchTurn(
+    swarmId: string,
+    memberName: string,
+    prompt: string,
+    isFailoverRetry = false,
+    stepContinueCount = 0,
+  ): Promise<void> {
     const key = `${swarmId}:${memberName}`
     if (this.runningTurns.has(key)) return
     this.clearHibernateTimer(key)
@@ -1579,6 +1770,7 @@ export class SwarmService {
     this.emit({ type: 'swarm.member', swarmId, member: working })
 
     let failoverRetryPrompt: string | null = null
+    let stepContinuePrompt: string | null = null
 
     try {
       const apiUrl = this.internalApiUrl()
@@ -1730,6 +1922,55 @@ export class SwarmService {
         return
       }
 
+      // Transport / Proxy TLS / Host Subagent / External CLI Outage Auto-Failover
+      if (!res.ok && res.error && !isFailoverRetry && TRANSPORT_FAILOVER_RE.test(res.error)) {
+        const isHostOnlyInProc = member.backend === 'dsh-in-process' && !this.configuredProviderKeys().has(member.providerId)
+        if (!isHostOnlyInProc) {
+          this.degradedBackends.set(member.backend, Date.now() + 15 * 60_000)
+        }
+        this.recordTranscript({
+          swarmId,
+          memberName,
+          kind: 'status',
+          title: '通道异常熔断 · 自动切换健康模型',
+          text: `原通道 ${member.modelLabel} (${member.backend}/${member.providerId}) 执行异常：${res.error}`,
+        })
+        try {
+          const catalog = await this.getCatalog()
+          const fallback = this.pickHealthyFallbackModel(
+            catalog,
+            isHostOnlyInProc
+              ? { providerId: member.providerId, target: targetKey }
+              : { backend: member.backend, target: targetKey },
+            member.role,
+            swarmId,
+          )
+          if (fallback && fallback.target !== targetKey) {
+            const switched = await this.switchMemberModel({
+              swarmId,
+              name: memberName,
+              target: fallback.target,
+              failover: true,
+              reason: `通道运行异常自动熔断切换 (原通道 ${member.modelLabel} 失败)`,
+            })
+            const noticeChannel = memberName === 'coordinator' ? SWARM_EXEC_CHANNEL : switched.channels[0] ?? SWARM_MAIN_CHANNEL
+            const notice = this.store.appendPost({
+              swarmId,
+              channel: noticeChannel,
+              author: 'swarm-monitor',
+              mentions: [],
+              tags: ['failover'],
+              text: `[failover] @${memberName} 原通道 **${member.modelLabel}** (${member.backend}) 发生运行/网络异常，已自动无缝切换至健康模型 **${switched.modelLabel}** (${switched.backend}) 继续执行任务！`,
+            })
+            this.emit({ type: 'swarm.post', swarmId, post: notice })
+            failoverRetryPrompt = prompt
+            return
+          }
+        } catch {
+          // Fall through cleanly into standard error reporting
+        }
+      }
+
       const refreshed = this.store.getMember(swarmId, memberName) ?? working
       const inspectedWs = await this.workspaces.inspect(refreshed.workspace)
       const profile = classifyModel({ backend: member.backend, modelId: member.modelId })
@@ -1770,8 +2011,20 @@ export class SwarmService {
         })
       }
 
+      if (res.ok && res.truncatedByStepLimit && stepContinueCount < 3) {
+        this.recordTranscript({
+          swarmId,
+          memberName,
+          kind: 'status',
+          title: `单轮步数上限 · 自动续接 (${stepContinueCount + 1}/3)`,
+          text: '上下文已保留，正在自动续接执行下一步（请勿重复只读探索，立即派发或落盘修改）...',
+        })
+        stepContinuePrompt =
+          '[系统自动续接] 你刚才触达了单轮工具步数上限，前面已读取的文件与探索结果均已保留在当前上下文中。请勿重复探测，立刻执行下一步实质工作（派发小队/修改目标文件/跑验收命令），完成后调用 board_post 汇报并调用 swarm_park。'
+      }
+
       // If the agent produced direct text output without calling board_post, mirror a concise summary to its channel
-      if (res.ok && res.output.trim()) {
+      if (res.ok && !stepContinuePrompt && res.output.trim()) {
         const recentByMember = this.store
           .listPosts(swarmId, { channels: finished.channels, afterSeq: member.cursorSeq, limit: 20 })
           .some((p) => p.author === memberName)
@@ -1799,7 +2052,9 @@ export class SwarmService {
       this.runningTurns.delete(key)
       if (!this.disposed) {
         if (failoverRetryPrompt !== null) {
-          void this.dispatchTurn(swarmId, memberName, failoverRetryPrompt, true)
+          void this.dispatchTurn(swarmId, memberName, failoverRetryPrompt, true, stepContinueCount)
+        } else if (stepContinuePrompt !== null) {
+          void this.dispatchTurn(swarmId, memberName, stepContinuePrompt, isFailoverRetry, stepContinueCount + 1)
         } else {
           const after = this.store.getMember(swarmId, memberName)
           if (after && after.pendingWake && after.state !== 'killed' && after.state !== 'stopped' && after.state !== 'paused_quota') {

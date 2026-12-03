@@ -479,24 +479,29 @@ export class SwarmStore {
       created_at: number
     }>
 
+    const newestFirst = options.afterSeq === undefined
+    const orderSql = newestFirst ? 'ORDER BY seq DESC' : 'ORDER BY seq ASC'
+
     if (options.channel) {
       rows = this.db
         .prepare(
-          `SELECT * FROM posts WHERE swarm_id = ? AND channel = ? AND seq > ? ORDER BY seq ASC LIMIT ?`,
+          `SELECT * FROM posts WHERE swarm_id = ? AND channel = ? AND seq > ? ${orderSql} LIMIT ?`,
         )
         .all(swarmId, options.channel, afterSeq, limit) as typeof rows
     } else if (options.channels && options.channels.length > 0) {
       const placeholders = options.channels.map(() => '?').join(', ')
       rows = this.db
         .prepare(
-          `SELECT * FROM posts WHERE swarm_id = ? AND channel IN (${placeholders}) AND seq > ? ORDER BY seq ASC LIMIT ?`,
+          `SELECT * FROM posts WHERE swarm_id = ? AND channel IN (${placeholders}) AND seq > ? ${orderSql} LIMIT ?`,
         )
         .all(swarmId, ...options.channels, afterSeq, limit) as typeof rows
     } else {
       rows = this.db
-        .prepare(`SELECT * FROM posts WHERE swarm_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?`)
+        .prepare(`SELECT * FROM posts WHERE swarm_id = ? AND seq > ? ${orderSql} LIMIT ?`)
         .all(swarmId, afterSeq, limit) as typeof rows
     }
+
+    if (newestFirst) rows.reverse()
 
     return rows.map((r) => ({
       seq: r.seq,

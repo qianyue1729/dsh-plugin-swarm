@@ -71,6 +71,8 @@ export interface DriverTurnResult {
   cacheReadTokens: number
   durationMs: number
   error?: string
+  /** True when an in-process agentic tool loop reached its per-turn step cap while still executing tools. */
+  truncatedByStepLimit?: boolean
 }
 
 export interface SwarmExecutionDriver {

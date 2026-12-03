@@ -11,11 +11,12 @@
  *   4. Injects active Swarm Coordinator guidance into `ctx.systemPrompt`.
  *   5. Mounts authenticated `/api/dsh-swarm` REST + SSE endpoints on `ctx.webServer`.
  */
+import { existsSync, readFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import type { SwarmBackendKind } from '../shared/types.ts'
 import { AntigravityAcpDriver } from '../core/drivers/antigravity.ts'
-import { CustomAcpDriver } from '../core/drivers/custom-acp.ts'
 import { ClaudeCodeDriver, CodexDriver, createGeminiCliDriver, createOpenCodeDriver } from '../core/drivers/external-pilots.ts'
 import { DshInProcessDriver, type DshRuntimeHostBridge } from '../core/drivers/in-process.ts'
 import { ZCodeDriver } from '../core/drivers/zcode.ts'
@@ -124,6 +125,7 @@ export function apply(ctx: DshHostContext, config: PluginConfig = {}): void {
       if (!llm?.listProviders) return []
       const out: Array<{ providerId: string; providerLabel: string; modelId: string; modelLabel: string; efforts?: string[]; vision?: boolean }> = []
       for (const p of llm.listProviders()) {
+        // Never re-import Swarm's own bridged providers registered on `ctx.llm` (prevents circular duplicates)
         if (p.id.startsWith(SWARM_LLM_PROVIDER_PREFIX)) continue
         const providerLabel = p.displayName || p.name || p.id
         if (Array.isArray(p.models) && p.models.length > 0) {
@@ -221,13 +223,12 @@ export function apply(ctx: DshHostContext, config: PluginConfig = {}): void {
         secrets,
         bridge: dshBridge,
       }),
+      new AntigravityAcpDriver(),
+      new ZCodeDriver(),
       new ClaudeCodeDriver(),
       new CodexDriver(),
       createOpenCodeDriver(),
       createGeminiCliDriver(),
-      new ZCodeDriver(),
-      new AntigravityAcpDriver(),
-      new CustomAcpDriver(path.join(dshHome, 'swarm', 'custom-acp.json')),
     ],
     maxSquadDepth: config.maxSquadDepth ?? 3,
     hibernateAfterIdleMs: config.hibernateAfterIdleMs ?? 60_000,
@@ -249,6 +250,7 @@ export function apply(ctx: DshHostContext, config: PluginConfig = {}): void {
         })
       }
     },
+    hasLiveHostSession: (sid) => Boolean(readOptional<DshHostContext['agents']>(ctx, 'agents')?.get?.(sid)),
   })
 
   if (ctx.provide) {
@@ -724,7 +726,7 @@ export function apply(ctx: DshHostContext, config: PluginConfig = {}): void {
   if (ctx.inject) ctx.inject(['systemPrompt'], mountPrompt)
   else if (ctx.systemPrompt) mountPrompt(ctx)
 
-  // 5. Register all ready Swarm Pilots & user-configured APIs directly into DSH's native Model Selector (`ctx.llm`)
+  // 5. Register all ready Swarm Pilots (Google Antigravity, ZCode, CLI/ACP) & user-configured APIs directly into DSH's native Model Selector (`ctx.llm`)!
   const mountLlmBridge = (llmCtx: DshHostContext) => {
     const llm = llmCtx.llm
     if (!llm?.registerAdapter) return
@@ -781,6 +783,96 @@ export function apply(ctx: DshHostContext, config: PluginConfig = {}): void {
   }
   if (ctx.inject) ctx.inject(['llm'], mountLlmBridge)
   else if (ctx.llm) mountLlmBridge(ctx)
+
+  // 6. Optional degraded-backend hints & clean boot recovery via env (`DSH_SWARM_DEGRADED_BACKENDS`, `DSH_SWARM_RESUME_SWARM`)
+  const degradedList = (process.env.DSH_SWARM_DEGRADED_BACKENDS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+  for (const b of degradedList) {
+    service.markBackendDegraded(b as SwarmBackendKind, 30 * 60_000)
+  }
+
+  const resumeSwarmId = (process.env.DSH_SWARM_RESUME_SWARM || '').trim()
+  if (resumeSwarmId) {
+    const reactivate = process.env.DSH_SWARM_REACTIVATE === '1'
+    const retryFailed = process.env.DSH_SWARM_RETRY_FAILED === '1'
+    const promptFile = (process.env.DSH_SWARM_RESUME_PROMPT_FILE || '').trim()
+    let resumePrompt = (process.env.DSH_SWARM_RESUME_PROMPT || '').trim()
+    if (!resumePrompt && promptFile && existsSync(promptFile)) {
+      try {
+        resumePrompt = readFileSync(promptFile, 'utf8').trim()
+      } catch {
+        // Ignore unreadable prompt file
+      }
+    }
+    const resumeTimer = setTimeout(() => {
+      void (async () => {
+        let snap = service.getSnapshot(resumeSwarmId)
+        if (!snap) return
+        if (reactivate && snap.status !== 'active') {
+          store.updateSwarmMeta(resumeSwarmId, { status: 'active' })
+          snap = service.getSnapshot(resumeSwarmId)
+          if (!snap) return
+        }
+        if (snap.status !== 'active') return
+
+        // Reset any stale `working` states left over from a prior process exit (nothing is running in-memory on boot)
+        for (const m of snap.members) {
+          if (m.state === 'working') {
+            store.upsertMember(resumeSwarmId, { ...m, state: 'waiting', pendingWake: false, lastActiveAt: Date.now() })
+          }
+        }
+        snap = service.getSnapshot(resumeSwarmId)
+        if (!snap) return
+
+        if (retryFailed) {
+          // Sequentially failover & recover all errored / paused_quota members (or explicitly listed members) so load spreads cleanly
+          const explicitList = (process.env.DSH_SWARM_RETRY_MEMBERS || '')
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+          const targets =
+            explicitList.length > 0
+              ? snap.members.filter((m) => explicitList.includes(m.name))
+              : snap.members
+                  .filter((m) => m.name !== 'coordinator' && (m.state === 'error' || m.state === 'paused_quota'))
+                  .sort((a, b) => (a.role === 'worker' ? 0 : 1) - (b.role === 'worker' ? 0 : 1))
+          for (const m of targets) {
+            try {
+              const needsFailover = m.state === 'error' || m.state === 'paused_quota'
+              await service.retryMember(resumeSwarmId, m.name, {
+                failover: needsFailover,
+                reason: needsFailover ? '原通道执行失败，自动切换健康模型并续跑当前 Brief' : '续跑当前任务',
+              })
+            } catch (err) {
+              ctx.logger?.warn?.(`dsh-plugin-swarm: retryMember(${m.name}) failed`, err)
+            }
+          }
+        }
+
+        const coord = snap.members.find((m) => m.name === 'coordinator')
+        if (!coord) return
+        if (coord.state === 'error' || coord.state === 'paused_quota') {
+          await service
+            .retryMember(resumeSwarmId, 'coordinator', {
+              failover: true,
+              reason: '检测到原通道不可达，已自动热切换至健康旗舰并续跑',
+              prompt: resumePrompt || undefined,
+            })
+            .catch((err) => ctx.logger?.warn?.('dsh-plugin-swarm: resumeSwarm failed', err))
+        } else if ((coord.state === 'waiting' || coord.state === 'hibernated') && resumePrompt) {
+          await service
+            .retryMember(resumeSwarmId, 'coordinator', {
+              failover: false,
+              prompt: resumePrompt,
+            })
+            .catch((err) => ctx.logger?.warn?.('dsh-plugin-swarm: resumeSwarm waiting/hibernated wake failed', err))
+        }
+      })()
+    }, 1_500)
+    resumeTimer.unref?.()
+  }
 }
 
 export { SwarmService, SwarmStore, SwarmWorkspaceManager, SwarmRouter, SwarmSecretStore, SwarmDshLlmAdapter }

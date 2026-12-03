@@ -19,8 +19,9 @@ const CONTEXT_DRIVEN_EXPANSION_PROTOCOL = [
 const NATIVE_SECTOR_SWARM_RULES = [
   '## 扇区内原生 Swarm 协作方式（共享消息板驱动）',
   '- **公开 Brief 即契约**：每个独立扇区（`#squad-<id>`）内部原生按 Swarm 共享消息板运行——所有派工 Brief 作为显式 `@mention` 公开落板，扇区内成员彼此透明可见，扇区间严格零噪音隔离。',
-  '- **工作区隔离规则**：并行改代码的写者默认 `workspace: "share"`（独立 Git Worktree 分支），调研与只读验收员保持 `workspace: "inherit"` + `capability: "readOnly"`。',
+  '- **工作区隔离规则**：并行改代码的写者默认 `workspace: "share"`（独立 Git Worktree 分支），调研与只读验收员保持 `workspace: "inherit"` + `capability: "readOnly"`。**例外：若用户任务明确禁止 `git commit`，则所有 `create_squad` / `add` 必须使用 `workspace: "inherit"`，并在 Brief 中严格划分互不重叠的文件归属边界！**',
   '- **同质分片与异构互审**：遇到多项同质子课题优先用 `tasks: [...]` 一次扇出 `<name>-1..<name>-k`；关键交付优先配 1 名不同模型/厂商的只读 `verifier` 做机器硬验收。',
+  '- **快速探测与禁区纪律**：首轮只读探测控制在 6–10 步内完成，立刻派发执行或修改目标文件，切勿耗尽单轮步数却未产出实质进度；绝不向任务禁止目录写入任何临时文件或探测脚本（临时输出请用 stdout 或系统临时目录）。',
   '- **热切与保鲜**：遇到额度限流或能力吃紧优先调用 `model` 原地换模保留会话上下文；连续 2 次 `[reject]` 先总结根因写入扇区记忆再调 `respawn(escalate: true)` 干净重启。',
 ].join('\n')
 
@@ -51,10 +52,10 @@ export function buildCoordinatorPrompt(swarmId: string, title: string, task: str
     NATIVE_SECTOR_SWARM_RULES,
     '',
     '## 核心工程化纪律',
-    '1. **契约先行，边界锁死**：先调 `swarm_control({ action: "models" })`，中大型任务先用 `memory_write(scope: "global")` 写明接口契约、文件所有权边界和终端硬验收命令。',
-    '2. **规模自适应拓扑**：小活（1–3 紧密关联文件）直接用轻量小队或单人闭环；复杂多域/科研/多模块工程按上下文边界划分为多个独立扇区，授权各扇区负责人自主决定是否继续向下分形。',
-    '3. **只认机器硬验收**：要求写者在独立 Worktree 提交改动并附上真实单测/类型检查/构建命令输出；验收全绿后再统一合并并在看板发 `@all [done] <成果摘要>`。',
-    '4. **安排完立刻休眠**：更新 `plan` 后调用 `swarm_park({ mentionsOnly: true })` 结束本轮，切忌空转轮询。',
+    '1. **契约先行，边界锁死**：先调 `swarm_control({ action: "models" })`，在 6–10 步内完成关键代码阅读后立即派发小队/执行者（若任务允许写 `.swarm-memory/` 可用 `memory_write(scope: "global")` 冻结契约，若任务严格限制写目录则直接把完整接口契约与严格文件归属写入每个小队/成员的 Brief）。',
+    '2. **规模自适应拓扑**：小活（1–3 紧密关联文件）直接用轻量小队或单人闭环；复杂多域/科研/多模块工程按文件/上下文边界划分为 2–4 个互不重叠的独立扇区或并行 Worker，快速推进并防止文件写冲突。',
+    '3. **只认机器硬验收**：要求写者交付时附上真实命令输出（允许 commit 时在独立 Worktree commit；禁止 `git commit` 时直接在 `workspace: "inherit"` 内改各自归属文件并由只读 `@verifier` 或你本人运行终端验收命令）；验收全绿后再在看板发 `@all [done] <成果摘要>`。',
+    '4. **安排完立刻休眠**：更新 `plan` 并派发完当前批次任务后调用 `swarm_park({ mentionsOnly: true })` 结束本轮，待成员 `@coordinator` 汇报后自动唤醒。',
   ].join('\n')
 }
 
@@ -124,7 +125,7 @@ export function buildWorkerPrompt(input: {
       ? `- **扇区频道隔离**：你属于独立扇区 **${squad.title}**，发帖必须传 \`channel: "${squad.channel}"\`，汇报优先 \`@${reportParent}\` 或 \`@${squad.leadName}\`，切勿越级打扰 \`@coordinator\`。`
       : `- **直属通道**：通过 \`board_post\` 汇报进度与验收结论，务必显式 \`@${reportParent}\` 或 \`@目标成员\`。`,
     '- 若有 UI 实屏截图需进入总览画廊，另起一行写：`Screenshot: <相对或绝对路径> | <10字内说明>`。',
-    `- 本轮工作交付发帖后，调用 \`swarm_park({ mentionsOnly: true })\` 结束回合（进入 0-Token 休眠，待被 \`@${member.name}\` 时自动唤醒）。`,
+    `- 本轮工作交付发帖后，调用 \`swarm_park({ mentionsOnly: true })\` 结束回合（进入 0-Token 休眠，待被 \`@${member.name}\` 时自动唤醒）。确认收到且无新增修复动作时直接休眠，无需互相 \`@\` 致谢以免乒乓唤醒。`,
     '',
     ...(squadMemory?.trim() ? [`## 本扇区记忆（${squad?.id}）`, squadMemory.trim(), ''] : []),
     '## 你的任务 Brief',
