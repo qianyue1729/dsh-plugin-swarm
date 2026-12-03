@@ -151,6 +151,10 @@ export class SwarmService {
     this.internalAuthToken = options.internalAuthToken ?? randomUUID()
   }
 
+  getDriver(backend: SwarmBackendKind): SwarmExecutionDriver | undefined {
+    return this.drivers.get(backend)
+  }
+
   subscribe(listener: (ev: SwarmSseEvent) => void): () => void {
     this.listeners.add(listener)
     return () => {

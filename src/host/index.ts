@@ -19,6 +19,13 @@ import { CustomAcpDriver } from '../core/drivers/custom-acp.ts'
 import { ClaudeCodeDriver, CodexDriver, createGeminiCliDriver, createOpenCodeDriver } from '../core/drivers/external-pilots.ts'
 import { DshInProcessDriver, type DshRuntimeHostBridge } from '../core/drivers/in-process.ts'
 import { ZCodeDriver } from '../core/drivers/zcode.ts'
+import {
+  resolveSwarmTargetFromDshModel,
+  SWARM_LLM_PROVIDER_PREFIX,
+  SwarmDshLlmAdapter,
+  type DshAdapterRegistrationHandle,
+  type DshLlmRegistry,
+} from '../core/dsh-llm-bridge.ts'
 import { SwarmSecretStore } from '../core/providers.ts'
 import { SwarmRouter } from '../core/router.ts'
 import { SwarmService } from '../core/service.ts'
@@ -64,9 +71,7 @@ interface DshHostContext {
     register: (route: { kind: 'exact' | 'prefix'; path: string; handler: (req: never, res: never) => void | Promise<void> }) => () => void
   }
   connection?: ConnectionAuthChecker
-  llm?: {
-    listProviders?: () => Array<{ id: string; displayName?: string; models?: Array<{ id: string; name?: string; efforts?: string[]; vision?: boolean }> }>
-  }
+  llm?: DshLlmRegistry
   subagents?: {
     startContinuable?: (spec: Record<string, unknown>) => Promise<{ id: string }>
     sendMessage?: (spec: Record<string, unknown>) => Promise<unknown>
@@ -116,15 +121,33 @@ export function apply(ctx: DshHostContext, config: PluginConfig = {}): void {
       if (!llm?.listProviders) return []
       const out: Array<{ providerId: string; providerLabel: string; modelId: string; modelLabel: string; efforts?: string[]; vision?: boolean }> = []
       for (const p of llm.listProviders()) {
-        for (const m of p.models ?? []) {
-          out.push({
-            providerId: p.id,
-            providerLabel: p.displayName || p.id,
-            modelId: m.id,
-            modelLabel: m.name || m.id,
-            efforts: m.efforts,
-            vision: m.vision,
-          })
+        if (p.id.startsWith(SWARM_LLM_PROVIDER_PREFIX)) continue
+        const providerLabel = p.displayName || p.name || p.id
+        if (Array.isArray(p.models) && p.models.length > 0) {
+          for (const m of p.models) {
+            out.push({
+              providerId: p.id,
+              providerLabel,
+              modelId: m.id,
+              modelLabel: m.name || m.id,
+              efforts: m.efforts,
+              vision: m.vision,
+            })
+          }
+        } else if (typeof llm.listModels === 'function') {
+          try {
+            const listed = await llm.listModels(p.id)
+            for (const m of listed) {
+              out.push({
+                providerId: p.id,
+                providerLabel,
+                modelId: m.id,
+                modelLabel: m.name || m.id,
+              })
+            }
+          } catch {
+            // Skip unavailable provider
+          }
         }
       }
       return out
@@ -560,7 +583,16 @@ export function apply(ctx: DshHostContext, config: PluginConfig = {}): void {
       name: 'swarm',
       description: '直接启动跨厂商多 Agent 蜂群（自动使用策略锁定的旗舰总控模型，并展开右侧星轨看板）',
       input: { hint: '[--model <模型>] <任务目标> | status | models | stop', attachments: true },
-      handler: async (inv: { agent?: { session?: { id?: string }; cwd?: string; followup?: (msg: unknown) => void }; rawInput?: string }) => {
+      handler: async (inv: {
+        agent?: {
+          session?: { id?: string }
+          cwd?: string
+          model?: { provider?: string; model?: string }
+          config?: { provider?: string; model?: string }
+          followup?: (msg: unknown) => void
+        }
+        rawInput?: string
+      }) => {
         const raw = (inv.rawInput ?? '').trim()
         const sessionId = inv.agent?.session?.id ?? null
         const cwd = inv.agent?.cwd || process.cwd()
@@ -612,14 +644,19 @@ export function apply(ctx: DshHostContext, config: PluginConfig = {}): void {
         }
 
         const policy = service.getRoutingPolicy()
-        const shouldDispatchAutonomous = Boolean(explicitModel || policy.coordinatorTarget)
+        const sessionModelTarget = resolveSwarmTargetFromDshModel(
+          inv.agent?.model?.provider ?? inv.agent?.config?.provider,
+          inv.agent?.model?.model ?? inv.agent?.config?.model,
+        )
+        const targetOverride = explicitModel || (!policy.coordinatorTarget ? sessionModelTarget : null)
+        const shouldDispatchAutonomous = Boolean(targetOverride || policy.coordinatorTarget)
 
         try {
           const { swarm, coordinatorPrompt, coordinatorDispatched } = await service.startSwarm({
             task,
             workspacePath: cwd,
             rootSessionId: sessionId,
-            coordinatorTarget: explicitModel,
+            coordinatorTarget: targetOverride,
             dispatchCoordinator: shouldDispatchAutonomous,
           })
           const coord = swarm.members.find((m) => m.role === 'coordinator')
@@ -679,7 +716,62 @@ export function apply(ctx: DshHostContext, config: PluginConfig = {}): void {
   }
   if (ctx.inject) ctx.inject(['systemPrompt'], mountPrompt)
   else if (ctx.systemPrompt) mountPrompt(ctx)
+
+  // 5. Register all ready Swarm Pilots & user-configured APIs directly into DSH's native Model Selector (`ctx.llm`)
+  const mountLlmBridge = (llmCtx: DshHostContext) => {
+    const llm = llmCtx.llm
+    if (!llm?.registerAdapter) return
+    const llmAdapter = new SwarmDshLlmAdapter({
+      getCatalog: (force) => service.getCatalog(force),
+      getDriver: (backend) => service.getDriver(backend),
+      listConfiguredProviders: () => store.listProviders(),
+      secrets,
+    })
+    let regHandle: DshAdapterRegistrationHandle | null = null
+    let disposed = false
+    let syncing = false
+    let pendingResync = false
+
+    const syncLlmRoutes = async () => {
+      if (disposed) return
+      if (syncing) {
+        pendingResync = true
+        return
+      }
+      syncing = true
+      try {
+        const routes = await llmAdapter.refreshRoutes(false)
+        if (disposed) return
+        if (regHandle) {
+          regHandle.replace(routes)
+        } else if (routes.length > 0) {
+          regHandle = llm.registerAdapter!(routes, llmAdapter)
+        }
+      } catch (err) {
+        llmCtx.logger?.warn?.('dsh-plugin-swarm: ctx.llm adapter bridge sync failed', err)
+      } finally {
+        syncing = false
+        if (pendingResync && !disposed) {
+          pendingResync = false
+          void syncLlmRoutes()
+        }
+      }
+    }
+
+    void syncLlmRoutes()
+    const unsubCatalog = service.subscribe((ev) => {
+      if (ev.type === 'catalog.updated') void syncLlmRoutes()
+    })
+    llmCtx.effect?.(() => () => {
+      disposed = true
+      unsubCatalog()
+      regHandle?.()
+      regHandle = null
+    }, 'dsh-plugin-swarm: native ctx.llm model bridge')
+  }
+  if (ctx.inject) ctx.inject(['llm'], mountLlmBridge)
+  else if (ctx.llm) mountLlmBridge(ctx)
 }
 
-export { SwarmService, SwarmStore, SwarmWorkspaceManager, SwarmRouter, SwarmSecretStore }
+export { SwarmService, SwarmStore, SwarmWorkspaceManager, SwarmRouter, SwarmSecretStore, SwarmDshLlmAdapter }
 export * from '../shared/types.ts'

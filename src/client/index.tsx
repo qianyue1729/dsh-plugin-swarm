@@ -90,6 +90,8 @@ export function apply(ctx: DshClientContext): void {
     memberName: null,
     tab: 'live',
   }
+  let lastAutoOpenedSwarmId: string | null = null
+  let latestPillEl: HTMLElement | null = null
 
   const openMainWorkbench = () => {
     try {
@@ -101,7 +103,8 @@ export function apply(ctx: DshClientContext): void {
 
   const openSideDashboard = (el?: unknown) => {
     try {
-      const target = ctx.sidebarRight.commandTarget?.(el ?? (typeof document !== 'undefined' ? document.activeElement : null))
+      const candidate = el ?? latestPillEl ?? (typeof document !== 'undefined' ? document.activeElement : null)
+      const target = ctx.sidebarRight.commandTarget?.(candidate)
       if (target !== undefined && ctx.sidebarRight.openTabFromTarget) {
         ctx.sidebarRight.openTabFromTarget(SWARM_TAB_KIND, target)
         return
@@ -111,6 +114,41 @@ export function apply(ctx: DshClientContext): void {
     }
     openMainWorkbench()
   }
+
+  // Global SSE watcher mounted at plugin root so `/swarm <task>` auto-opens the Swarm Dashboard
+  // even when invoked from the Hero / New Session screen before `SwarmHeaderPill` mounts!
+  ctx.effect(() => {
+    if (typeof window === 'undefined') return
+    let alive = true
+    let knownIds: Set<string> | null = null
+    void swarmApi
+      .listSwarms()
+      .then((list) => {
+        if (alive) knownIds = new Set(list.map((s) => s.id))
+      })
+      .catch(() => {
+        if (alive) knownIds = new Set()
+      })
+    const unsub = swarmApi.subscribeEvents((ev) => {
+      if (!alive || ev.type !== 'swarm.updated') return
+      if (knownIds === null) return
+      if (
+        !knownIds.has(ev.summary.id) &&
+        ev.summary.status === 'active' &&
+        Date.now() - ev.summary.updatedAt < 15_000 &&
+        lastAutoOpenedSwarmId !== ev.summary.id
+      ) {
+        knownIds.add(ev.summary.id)
+        lastAutoOpenedSwarmId = ev.summary.id
+        sharedFocus = { swarmId: ev.summary.id, memberName: 'coordinator', tab: 'live' }
+        openSideDashboard(latestPillEl)
+      }
+    })
+    return () => {
+      alive = false
+      unsub()
+    }
+  }, 'dsh-plugin-swarm: global /swarm auto-open watcher')
 
   const backToConversation = () => {
     try {
@@ -198,9 +236,11 @@ export function apply(ctx: DshClientContext): void {
             seen !== null &&
             !seen.has(ev.summary.id) &&
             ev.summary.status === 'active' &&
-            Date.now() - ev.summary.updatedAt < 15_000
+            Date.now() - ev.summary.updatedAt < 15_000 &&
+            lastAutoOpenedSwarmId !== ev.summary.id
           ) {
             seen.add(ev.summary.id)
+            lastAutoOpenedSwarmId = ev.summary.id
             sharedFocus = { swarmId: ev.summary.id, memberName: 'coordinator', tab: 'live' }
             openSideDashboard(pillBtnRef.current)
           }
@@ -220,7 +260,10 @@ export function apply(ctx: DshClientContext): void {
 
     return (
       <button
-        ref={pillBtnRef}
+        ref={(el) => {
+          pillBtnRef.current = el
+          if (el) latestPillEl = el
+        }}
         type="button"
         onClick={(e) => openSideDashboard(e.currentTarget)}
         title="在对话右侧打开蜂群星轨仪表盘，点击任意节点直达执行会话"
