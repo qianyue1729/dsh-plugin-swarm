@@ -11,7 +11,7 @@
  *      — keep Swarm docked beside your Coordinator chat, with one-click "⤢ 主页展开" into DSH's main stage.
  *   4. Optional Keyboard Shortcut (`workspace.swarm`: Cmd/Ctrl+Shift+S on Desktop, Cmd/Ctrl+Alt+S on Web).
  */
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import type { SwarmSummary } from '../shared/types.ts'
 import { swarmApi } from './api.ts'
@@ -171,19 +171,43 @@ export function apply(ctx: DshClientContext): void {
   /** Compact live Swarm status button seated inside DSH's conversation session header. */
   function SwarmHeaderPill(): ReactNode {
     const [swarms, setSwarms] = useState<SwarmSummary[]>([])
+    const pillBtnRef = useRef<HTMLButtonElement | null>(null)
+    const knownSwarmIdsRef = useRef<Set<string> | null>(null)
+
     useEffect(() => {
       let alive = true
-      const load = () => {
+      const load = (isInitial = false) => {
         void swarmApi
           .listSwarms()
           .then((list) => {
-            if (alive) setSwarms(list)
+            if (!alive) return
+            if (isInitial || knownSwarmIdsRef.current === null) {
+              knownSwarmIdsRef.current = new Set(list.map((s) => s.id))
+            } else {
+              for (const s of list) knownSwarmIdsRef.current.add(s.id)
+            }
+            setSwarms(list)
           })
           .catch(() => {})
       }
-      load()
+      load(true)
       const unsub = swarmApi.subscribeEvents((ev) => {
-        if (ev.type === 'swarm.updated' || ev.type === 'swarm.member') load()
+        if (ev.type === 'swarm.updated') {
+          const seen = knownSwarmIdsRef.current
+          if (
+            seen !== null &&
+            !seen.has(ev.summary.id) &&
+            ev.summary.status === 'active' &&
+            Date.now() - ev.summary.updatedAt < 15_000
+          ) {
+            seen.add(ev.summary.id)
+            sharedFocus = { swarmId: ev.summary.id, memberName: 'coordinator', tab: 'live' }
+            openSideDashboard(pillBtnRef.current)
+          }
+          load(false)
+        } else if (ev.type === 'swarm.member') {
+          load(false)
+        }
       })
       return () => {
         alive = false
@@ -196,6 +220,7 @@ export function apply(ctx: DshClientContext): void {
 
     return (
       <button
+        ref={pillBtnRef}
         type="button"
         onClick={(e) => openSideDashboard(e.currentTarget)}
         title="在对话右侧打开蜂群星轨仪表盘，点击任意节点直达执行会话"

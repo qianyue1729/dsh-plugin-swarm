@@ -241,11 +241,21 @@ export function createSwarmHttpHandler(options: {
           sendJson(res, 400, { error: 'task 不能为空' })
           return
         }
+        const coordinatorTarget =
+          typeof body.coordinatorTarget === 'string' && body.coordinatorTarget.trim()
+            ? body.coordinatorTarget.trim()
+            : null
+        const dispatchCoordinator =
+          typeof body.dispatchCoordinator === 'boolean'
+            ? body.dispatchCoordinator
+            : Boolean(coordinatorTarget)
         const resStart = await service.startSwarm({
           task,
           workspacePath,
           title: typeof body.title === 'string' ? body.title : undefined,
           rootSessionId: typeof body.rootSessionId === 'string' ? body.rootSessionId : null,
+          coordinatorTarget,
+          dispatchCoordinator,
         })
         sendJson(res, 200, resStart)
         return

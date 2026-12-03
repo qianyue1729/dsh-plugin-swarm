@@ -57,7 +57,9 @@ export const swarmApi = {
     workspacePath: string
     title?: string
     rootSessionId?: string | null
-  }): Promise<{ swarm: SwarmSnapshot; coordinatorPrompt: string }> {
+    coordinatorTarget?: string | null
+    dispatchCoordinator?: boolean
+  }): Promise<{ swarm: SwarmSnapshot; coordinatorPrompt: string; coordinatorDispatched?: boolean }> {
     return requestJson('/swarms/start', {
       method: 'POST',
       body: JSON.stringify(input),

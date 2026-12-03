@@ -10,6 +10,20 @@ import { enrichQuota } from './quota-probes.ts'
 
 export const CODING_PLAN_PRESETS: readonly CodingPlanPreset[] = [
   {
+    id: 'google-gemini',
+    name: 'Google Gemini Official API',
+    vendor: 'Google',
+    api: 'openai-completions',
+    defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+    defaultApiKeyEnv: 'GEMINI_API_KEY',
+    description: 'Google Gemini 4 Carbon / Argon / Hydrogen 官方 OpenAI 兼容接口（也支持填自建/中转代理 Base URL）',
+    defaultModels: [
+      { id: 'gemini-4-carbon', name: 'Gemini 4 Carbon', tier: 'architect', vision: true, contextWindow: 2000000, efforts: ['medium', 'high', 'max'] },
+      { id: 'gemini-4-argon', name: 'Gemini 4 Argon', tier: 'architect', vision: true, contextWindow: 2000000, efforts: ['medium', 'high'] },
+      { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', tier: 'fast', vision: true, contextWindow: 1000000 },
+    ],
+  },
+  {
     id: 'deepseek',
     name: 'DeepSeek Official API',
     vendor: 'DeepSeek',

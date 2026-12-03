@@ -13,7 +13,7 @@
  *       5) 协作图谱 (Graph): Organic-Growth 60fps Orbital & Tree Graph + Hover Spotlight + Click-to-Stream
  *       6) 接入与额度 (Pilots): 6 Pilots + 5-Vendor Real Quota Probes & Pace Forecast + 9 Coding Plan Presets + DSH YAML Patch
  */
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import type {
   SwarmCatalogSnapshot,
@@ -194,9 +194,16 @@ export function SwarmDashboard({
     }
   }, [])
 
+  const knownSwarmIdsRef = useRef<Set<string> | null>(null)
+
   const refreshSwarmList = useCallback(async () => {
     try {
       const list = await swarmApi.listSwarms()
+      if (knownSwarmIdsRef.current === null) {
+        knownSwarmIdsRef.current = new Set(list.map((s) => s.id))
+      } else {
+        for (const s of list) knownSwarmIdsRef.current.add(s.id)
+      }
       setSwarms(list)
       setSelectedSwarmId((prev) => {
         if (prev && list.some((s) => s.id === prev)) return prev
@@ -317,14 +324,29 @@ export function SwarmDashboard({
           return { ...m, [actKey]: label }
         })
       } else if (ev.type === 'swarm.updated' || ev.type === 'swarm.post' || ev.type === 'swarm.member') {
+        const isBrandNewActive =
+          ev.type === 'swarm.updated' &&
+          knownSwarmIdsRef.current !== null &&
+          !knownSwarmIdsRef.current.has(ev.summary.id) &&
+          ev.summary.status === 'active' &&
+          Date.now() - ev.summary.updatedAt < 15_000
+        if (isBrandNewActive && knownSwarmIdsRef.current) {
+          knownSwarmIdsRef.current.add(ev.summary.id)
+        }
         void refreshSwarmList()
-        setSelectedSwarmId((curr) => {
-          const targetId = curr || ev.swarmId
-          if (targetId === ev.swarmId) {
-            void refreshSnapshot(targetId)
-          }
-          return curr ?? ev.swarmId
-        })
+        if (isBrandNewActive) {
+          setSelectedSwarmId(ev.swarmId)
+          setSelectedMemberName('coordinator')
+          void refreshSnapshot(ev.swarmId)
+        } else {
+          setSelectedSwarmId((curr) => {
+            const targetId = curr || ev.swarmId
+            if (targetId === ev.swarmId) {
+              void refreshSnapshot(targetId)
+            }
+            return curr ?? ev.swarmId
+          })
+        }
       }
     })
     return unsub
@@ -435,6 +457,7 @@ export function SwarmDashboard({
         task: newTask.trim(),
         workspacePath: newWorkspace.trim() || '.',
         rootSessionId: sessionId ?? null,
+        dispatchCoordinator: Boolean(catalog?.routingPolicy?.coordinatorTarget),
       })
       setShowNewModal(false)
       setNewTitle('')

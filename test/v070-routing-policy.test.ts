@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { detectSystemProxyEnv } from '../src/core/drivers/antigravity.ts'
 import { CustomAcpDriver } from '../src/core/drivers/custom-acp.ts'
 import type { SwarmExecutionDriver } from '../src/core/drivers/types.ts'
-import { SwarmSecretStore } from '../src/core/providers.ts'
+import { CODING_PLAN_PRESETS, SwarmSecretStore } from '../src/core/providers.ts'
 import { SwarmRouter, classifyModel, isFlagshipModel } from '../src/core/router.ts'
 import { SwarmService } from '../src/core/service.ts'
 import { SwarmStore } from '../src/core/store.ts'
@@ -314,5 +314,106 @@ describe('Routing Backend Allowlist, BYO API / CLI / ACP & CustomAcpDriver', () 
     expect(env.HTTP_PROXY).toBe('http://127.0.0.1:7890')
     expect(env.NO_PROXY).toContain('127.0.0.1')
     expect(env.NO_PROXY).toContain('localhost')
+  })
+
+  it('dispatches pinned external Coordinator directly via driver & wakes on @coordinator without DSH sessionId leak', async () => {
+    const dataDir = makeTempDir('dsh-swarm-v121-data-')
+    const repoDir = makeTempDir('dsh-swarm-v121-repo-')
+    const dbPath = path.join(dataDir, 'swarms.sqlite')
+    const mixed = buildMixedCatalog()
+
+    const dispatchedTurns: Array<{ memberName: string; modelId: string; sessionId: string | null; prompt: string }> = []
+    const antigravityModels = mixed.filter((m) => m.backend === 'antigravity')
+    const antigravityDriver: SwarmExecutionDriver = {
+      ...makeStubDriver('antigravity', antigravityModels),
+      async runTurn(req) {
+        dispatchedTurns.push({
+          memberName: req.memberName,
+          modelId: req.modelId,
+          sessionId: req.sessionId,
+          prompt: req.prompt,
+        })
+        return {
+          ok: true,
+          sessionId: 'agy-sess-1',
+          output: '已收到任务，开始编排',
+          inputTokens: 120,
+          outputTokens: 45,
+          cacheReadTokens: 0,
+          durationMs: 25,
+        }
+      },
+    }
+
+    const store = new SwarmStore(dbPath)
+    let dshFollowupWakes = 0
+    const service = new SwarmService({
+      store,
+      workspaces: new SwarmWorkspaceManager(path.join(dataDir, 'worktrees')),
+      router: new SwarmRouter(),
+      secrets: new SwarmSecretStore(path.join(dataDir, 'secrets.json')),
+      drivers: [
+        makeStubDriver('dsh-in-process', mixed.filter((m) => m.backend === 'dsh-in-process')),
+        makeStubDriver('zcode', mixed.filter((m) => m.backend === 'zcode')),
+        antigravityDriver,
+      ],
+      onCoordinatorWake: async () => {
+        dshFollowupWakes += 1
+      },
+    })
+
+    service.setRoutingPolicy({
+      coordinatorTarget: 'antigravity::google::gemini-4-carbon',
+      squadLeadTarget: 'antigravity::google::gemini-4-carbon',
+      allowedBackends: null,
+    })
+
+    const { swarm, coordinatorDispatched } = await service.startSwarm({
+      task: '优化开源蜂群调度性能',
+      workspacePath: repoDir,
+      rootSessionId: 'dsh-chat-uuid-999',
+      dispatchCoordinator: true,
+    })
+
+    expect(coordinatorDispatched).toBe(true)
+    await new Promise((r) => setTimeout(r, 60))
+
+    expect(dispatchedTurns.length).toBe(1)
+    expect(dispatchedTurns[0]!.memberName).toBe('coordinator')
+    expect(dispatchedTurns[0]!.modelId).toBe('gemini-4-carbon')
+    expect(dispatchedTurns[0]!.sessionId).toBeNull()
+    expect(dshFollowupWakes).toBe(0)
+
+    service.postToBoard({
+      swarmId: swarm.id,
+      author: 'human',
+      channel: 'exec',
+      text: '@coordinator 请优先检查渲染帧率',
+    })
+    await new Promise((r) => setTimeout(r, 60))
+
+    expect(dispatchedTurns.length).toBe(2)
+    expect(dispatchedTurns[1]!.sessionId).toBe('agy-sess-1')
+    expect(dshFollowupWakes).toBe(0)
+
+    await expect(
+      service.startSwarm({
+        task: '不存在的模型',
+        workspacePath: repoDir,
+        coordinatorTarget: 'nonexistent-model-xyz',
+        dispatchCoordinator: true,
+      }),
+    ).rejects.toThrow(/未找到匹配的模型/)
+
+    await service.dispose()
+    store.close()
+  })
+
+  it('includes Google Gemini Official API preset with Gemini 4 flagship models', () => {
+    const geminiPreset = CODING_PLAN_PRESETS.find((p) => p.id === 'google-gemini')
+    expect(geminiPreset).toBeDefined()
+    expect(geminiPreset!.defaultBaseUrl).toContain('generativelanguage.googleapis.com')
+    expect(geminiPreset!.defaultApiKeyEnv).toBe('GEMINI_API_KEY')
+    expect(geminiPreset!.defaultModels.some((m) => m.id === 'gemini-4-carbon')).toBe(true)
   })
 })

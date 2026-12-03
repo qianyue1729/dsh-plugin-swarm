@@ -544,14 +544,22 @@ export function apply(ctx: DshHostContext, config: PluginConfig = {}): void {
   else if (ctx.tools) mountTools(ctx)
 
   // 3. Register `/swarm <task>` slash command on `ctx.commands`
+  const parseSwarmArgs = (raw: string): { explicitModel: string | null; task: string } => {
+    const m = /^(?:--model|-m)\s+(\S+)(?:\s+([\s\S]*))?$/i.exec(raw.trim())
+    if (m) {
+      return { explicitModel: m[1]!.trim(), task: (m[2] ?? '').trim() }
+    }
+    return { explicitModel: null, task: raw.trim() }
+  }
+
   const mountCommands = (cmdCtx: DshHostContext) => {
     const commands = cmdCtx.commands
     if (!commands) return
     const dispose = commands.register({
       definitionId: 'dsh-plugin-swarm/swarm',
       name: 'swarm',
-      description: '启动跨厂商多 Agent 蜂群协作模式，并在右侧打开 Swarm 看板',
-      input: { hint: '<任务目标 | status | stop>', attachments: true },
+      description: '直接启动跨厂商多 Agent 蜂群（自动使用策略锁定的旗舰总控模型，并展开右侧星轨看板）',
+      input: { hint: '[--model <模型>] <任务目标> | status | models | stop', attachments: true },
       handler: async (inv: { agent?: { session?: { id?: string }; cwd?: string; followup?: (msg: unknown) => void }; rawInput?: string }) => {
         const raw = (inv.rawInput ?? '').trim()
         const sessionId = inv.agent?.session?.id ?? null
@@ -559,14 +567,37 @@ export function apply(ctx: DshHostContext, config: PluginConfig = {}): void {
 
         if (!raw || raw === 'status') {
           const list = service.listSwarms()
+          const policy = service.getRoutingPolicy()
+          const policyNote = `总控策略：${policy.coordinatorTarget ?? '跟随当前会话模型'} · 二级 MT：${policy.squadLeadTarget ?? '自动旗舰路由'}`
           if (list.length === 0) {
-            return { kind: 'success', text: '当前尚无运行中的 Swarm。用法：`/swarm <任务描述>` 启动多 Agent 蜂群。' }
+            return {
+              kind: 'success',
+              text: `当前尚无运行中的 Swarm（${policyNote}）。用法：\`/swarm <任务描述>\` 或 \`/swarm --model gemini-4-carbon <任务描述>\` 直接启动。`,
+            }
           }
           const top = list[0]!
           return {
             kind: 'success',
-            text: `活跃集群：${top.title} (${top.id}) · 状态 ${top.status} · 成员 ${top.memberCount} · 小组 ${top.squadCount} · 帖子 ${top.postCount} · 预估成本 $${top.estimatedCostUsd.toFixed(4)}`,
+            text: `活跃集群：${top.title} (${top.id}) · 状态 ${top.status} · 成员 ${top.memberCount} · 小组 ${top.squadCount} · 帖子 ${top.postCount} · 预估成本 $${top.estimatedCostUsd.toFixed(4)}（${policyNote}）`,
           }
+        }
+        if (raw === 'models') {
+          const catalog = await service.getCatalog(false)
+          const policy = catalog.routingPolicy
+          const grouped = new Map<string, string[]>()
+          for (const m of catalog.models) {
+            const list = grouped.get(m.backend) ?? []
+            list.push(m.modelId)
+            grouped.set(m.backend, list)
+          }
+          const lines = [
+            `当前已汇聚 ${catalog.models.length} 个就绪模型：`,
+            `• L0 总控策略：${policy?.coordinatorTarget ?? '跟随当前会话模型'}`,
+            `• L1/L2+ MT 策略：${policy?.squadLeadTarget ?? '自动旗舰路由'}`,
+            ...Array.from(grouped.entries()).map(([b, ids]) => `• ${b} (${ids.length})：${ids.slice(0, 8).join(', ')}${ids.length > 8 ? ' ...' : ''}`),
+            '可直接输入 `/swarm <任务>` 使用总控策略启动，或 `/swarm --model <模型ID> <任务>` 指定本次总控。',
+          ]
+          return { kind: 'success', text: lines.join('\n') }
         }
         if (raw === 'stop') {
           const activeId = (sessionId && store.findSwarmByRootSession(sessionId)) || service.listSwarms()[0]?.id
@@ -575,22 +606,49 @@ export function apply(ctx: DshHostContext, config: PluginConfig = {}): void {
           return { kind: 'success', text: `已停止集群 ${activeId} 并释放全部子进程。` }
         }
 
-        const { swarm, coordinatorPrompt } = await service.startSwarm({
-          task: raw,
-          workspacePath: cwd,
-          rootSessionId: sessionId,
-        })
-        if (inv.agent?.followup) {
-          inv.agent.followup({
-            role: 'user',
-            content: [{ type: 'text', text: coordinatorPrompt }],
-            source: { kind: 'user' },
-            timestamp: Date.now(),
-          })
+        const { explicitModel, task } = parseSwarmArgs(raw)
+        if (!task) {
+          return { kind: 'error', text: '请提供任务目标，例如：`/swarm 优化当前项目的性能` 或 `/swarm --model gemini-4-carbon 审查代码架构`。' }
         }
-        return {
-          kind: 'success',
-          text: `已启动跨厂商蜂群「${swarm.title}」（${swarm.id}）。右侧 Swarm 看板可实时查看进度、消息板、成员与星轨协作图谱。`,
+
+        const policy = service.getRoutingPolicy()
+        const shouldDispatchAutonomous = Boolean(explicitModel || policy.coordinatorTarget)
+
+        try {
+          const { swarm, coordinatorPrompt, coordinatorDispatched } = await service.startSwarm({
+            task,
+            workspacePath: cwd,
+            rootSessionId: sessionId,
+            coordinatorTarget: explicitModel,
+            dispatchCoordinator: shouldDispatchAutonomous,
+          })
+          const coord = swarm.members.find((m) => m.role === 'coordinator')
+
+          if (coordinatorDispatched) {
+            const mtNote = policy.squadLeadTarget ? ` · 二级 MT：${policy.squadLeadTarget}` : ''
+            return {
+              kind: 'success',
+              text: `已由总控「${coord?.modelLabel ?? 'Coordinator'} (${coord?.backend ?? 'external'})」直接启动蜂群「${swarm.title}」（${swarm.id}${mtNote}）。右侧 Swarm 看板将自动展开并实时直播总控思维链、工具调用与星轨协作图谱。`,
+            }
+          }
+
+          if (inv.agent?.followup) {
+            inv.agent.followup({
+              role: 'user',
+              content: [{ type: 'text', text: coordinatorPrompt }],
+              source: { kind: 'user' },
+              timestamp: Date.now(),
+            })
+          }
+          return {
+            kind: 'success',
+            text: `已启动跨厂商蜂群「${swarm.title}」（${swarm.id}）。右侧 Swarm 看板可实时查看进度、消息板、成员与星轨协作图谱。`,
+          }
+        } catch (err) {
+          return {
+            kind: 'error',
+            text: err instanceof Error ? err.message : String(err),
+          }
         }
       },
     })

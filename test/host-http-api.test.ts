@@ -124,6 +124,41 @@ describe('Host Cordis Plugin + Authenticated HTTP/SSE API', () => {
       expect(cmdRes.kind).toBe('success')
       expect(followups).toHaveLength(1)
 
+      // 2b. Verify `/swarm models` & `/swarm` direct autonomous Coordinator launch when pinned (bypassing DSH chat followup!)
+      const swarmSvc = mockCtx.swarm as {
+        setRoutingPolicy: (patch: { coordinatorTarget?: string | null }) => unknown
+        dispatchTurn: (swarmId: string, memberName: string, prompt: string) => Promise<void>
+      }
+      const dispatchedCalls: Array<{ swarmId: string; memberName: string }> = []
+      const origDispatch = swarmSvc.dispatchTurn.bind(swarmSvc)
+      swarmSvc.dispatchTurn = async (sid: string, memberName: string) => {
+        dispatchedCalls.push({ swarmId: sid, memberName })
+      }
+      try {
+        swarmSvc.setRoutingPolicy({ coordinatorTarget: 'antigravity::google::gemini-4-carbon' })
+        const pinnedCmdRes = await cmdHandler({
+          rawInput: '直接用旗舰总控启动蜂群',
+          agent: {
+            session: { id: 'sess_main_2' },
+            cwd: dir,
+            followup: (msg: unknown) => followups.push(msg),
+          },
+        })
+        expect(pinnedCmdRes.kind).toBe('success')
+        expect(pinnedCmdRes.text).toMatch(/gemini[- ]4[- ]carbon/i)
+        expect(followups).toHaveLength(1)
+        expect(dispatchedCalls).toHaveLength(1)
+        expect(dispatchedCalls[0]!.memberName).toBe('coordinator')
+
+        const modelsRes = await cmdHandler({ rawInput: 'models', agent: { session: { id: 'sess_main_2' }, cwd: dir } })
+        expect(modelsRes.kind).toBe('success')
+        expect(modelsRes.text).toContain('L0 总控策略：antigravity::google::gemini-4-carbon')
+
+        swarmSvc.setRoutingPolicy({ coordinatorTarget: null })
+      } finally {
+        swarmSvc.dispatchTurn = origDispatch
+      }
+
       // 3. System prompt section activates for sess_main_1
       expect(registeredPrompts[0]!.text({ agent: { session: { id: 'sess_main_1' } } })).toContain('DSH Swarm')
       expect(registeredPrompts[0]!.text({ agent: { session: { id: 'unrelated_sess' } } })).toBe('')
@@ -138,8 +173,8 @@ describe('Host Cordis Plugin + Authenticated HTTP/SSE API', () => {
 
       // 5. REST endpoints: list swarms, post message, memory read/write, catalog, patch yaml, preview HTML
       const listRes = (await (await fetch(`${baseUrl}/swarms`)).json()) as { swarms: Array<{ id: string }> }
-      expect(listRes.swarms).toHaveLength(1)
-      const swarmId = listRes.swarms[0]!.id
+      expect(listRes.swarms.length).toBeGreaterThanOrEqual(2)
+      const swarmId = listRes.swarms[listRes.swarms.length - 1]!.id
 
       // Subscribe to SSE before posting to verify live event push
       const sseController = new AbortController()

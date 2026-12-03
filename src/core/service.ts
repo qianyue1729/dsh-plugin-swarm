@@ -363,18 +363,88 @@ export class SwarmService {
     }
   }
 
+  private isAutonomousCoordinator(member: SwarmMember | null | undefined): boolean {
+    if (!member || member.role !== 'coordinator') return false
+    return member.backend !== 'dsh-in-process' || member.lastRoute?.source === 'explicit'
+  }
+
+  private matchCatalogModel(models: readonly SwarmModelOption[], query: string): SwarmModelOption | undefined {
+    const q = query.trim()
+    if (!q) return undefined
+    const lower = q.toLowerCase()
+    return (
+      models.find((m) => m.target === q) ??
+      models.find((m) => m.target.toLowerCase() === lower) ??
+      models.find((m) => m.modelId.toLowerCase() === lower) ??
+      models.find((m) => m.modelId.toLowerCase().includes(lower) || m.modelLabel.toLowerCase().includes(lower))
+    )
+  }
+
   async startSwarm(input: {
     task: string
     workspacePath: string
     title?: string
     rootSessionId?: string | null
+    coordinatorTarget?: string | null
     coordinatorBackend?: SwarmBackendKind
     coordinatorProviderId?: string
     coordinatorModelId?: string
-  }): Promise<{ swarm: SwarmSnapshot; coordinatorPrompt: string }> {
+    dispatchCoordinator?: boolean
+  }): Promise<{ swarm: SwarmSnapshot; coordinatorPrompt: string; coordinatorDispatched: boolean }> {
     const id = `sw_${randomUUID().slice(0, 10)}`
     const title = (input.title?.trim() || input.task.trim().slice(0, 42) || 'Swarm Session').replace(/\r?\n/g, ' ')
     const now = Date.now()
+
+    const policy = this.getRoutingPolicy()
+    let coordBackend: SwarmBackendKind = input.coordinatorBackend ?? 'dsh-in-process'
+    let coordProvider = input.coordinatorProviderId ?? 'deepseek'
+    let coordModelId = input.coordinatorModelId ?? 'deepseek-reasoner'
+    let coordModelLabel = input.coordinatorModelId ?? 'Coordinator (Active Session)'
+    let coordEffort: string | null = 'high'
+    let coordLastRoute: SwarmRouteSummary | null = null
+
+    const explicitTarget = input.coordinatorTarget?.trim() || null
+    const requestedTarget = explicitTarget || (!input.coordinatorModelId && !input.coordinatorBackend ? policy.coordinatorTarget : null)
+
+    if (requestedTarget) {
+      const catalog = await this.getCatalog()
+      const matched = this.matchCatalogModel(catalog.models, requestedTarget)
+      if (matched) {
+        coordBackend = matched.backend
+        coordProvider = matched.providerId
+        coordModelId = matched.modelId
+        coordModelLabel = matched.modelLabel
+        coordEffort = matched.efforts.includes('high') ? 'high' : matched.efforts[matched.efforts.length - 1] ?? null
+        coordLastRoute = {
+          tier: 'architect',
+          source: 'explicit',
+          confidence: 1,
+          latencyMs: 1,
+          reason: explicitTarget
+            ? `命令指定：总控 (L0) 使用 ${matched.modelLabel}`
+            : `策略锁定：总控 (L0) 固定使用 ${matched.modelLabel}`,
+        }
+      } else if (requestedTarget.includes('::')) {
+        const [backend, providerId, ...rest] = requestedTarget.split('::')
+        const modelId = rest.join('::')
+        coordBackend = backend as SwarmBackendKind
+        coordProvider = providerId || 'default'
+        coordModelId = modelId || 'default'
+        coordModelLabel = modelId || requestedTarget
+        coordLastRoute = {
+          tier: 'architect',
+          source: 'explicit',
+          confidence: 1,
+          latencyMs: 1,
+          reason: explicitTarget
+            ? `命令指定：总控 (L0) 使用 ${coordModelLabel}`
+            : `策略锁定：总控 (L0) 固定使用 ${coordModelLabel}`,
+        }
+      } else if (explicitTarget) {
+        throw new Error(`未找到匹配的模型「${explicitTarget}」，可运行 /swarm models 查看当前可用模型列表。`)
+      }
+    }
+
     this.store.createSwarm({
       id,
       title,
@@ -391,32 +461,8 @@ export class SwarmService {
       workspacePath: input.workspacePath,
     })
 
-    const policy = this.getRoutingPolicy()
-    let coordBackend: SwarmBackendKind = input.coordinatorBackend ?? 'dsh-in-process'
-    let coordProvider = input.coordinatorProviderId ?? 'deepseek'
-    let coordModelId = input.coordinatorModelId ?? 'deepseek-reasoner'
-    let coordModelLabel = input.coordinatorModelId ?? 'Coordinator (Active Session)'
-    let coordLastRoute: SwarmRouteSummary | null = null
-
-    if (!input.coordinatorModelId && !input.coordinatorBackend && policy.coordinatorTarget) {
-      const catalog = await this.getCatalog()
-      const matched = catalog.models.find(
-        (m) => m.target === policy.coordinatorTarget || m.modelId === policy.coordinatorTarget,
-      )
-      if (matched) {
-        coordBackend = matched.backend
-        coordProvider = matched.providerId
-        coordModelId = matched.modelId
-        coordModelLabel = matched.modelLabel
-        coordLastRoute = {
-          tier: 'architect',
-          source: 'explicit',
-          confidence: 1,
-          latencyMs: 1,
-          reason: `策略锁定：总控 (L0) 固定使用 ${matched.modelLabel}`,
-        }
-      }
-    }
+    const willDispatch = Boolean(input.dispatchCoordinator)
+    const isAutonomous = willDispatch || coordBackend !== 'dsh-in-process' || coordLastRoute?.source === 'explicit'
 
     const coordinator: SwarmMember = {
       name: 'coordinator',
@@ -425,18 +471,18 @@ export class SwarmService {
       providerId: coordProvider,
       modelId: coordModelId,
       modelLabel: coordModelLabel,
-      effort: 'high',
+      effort: coordEffort,
       capability: 'develop',
-      state: 'working',
+      state: willDispatch ? 'waiting' : 'working',
       parentName: null,
       squadId: null,
       channels: [SWARM_MAIN_CHANNEL, SWARM_EXEC_CHANNEL],
       workspace: coordWs,
-      sessionId: input.rootSessionId ?? null,
+      sessionId: isAutonomous ? null : (input.rootSessionId ?? null),
       cursorSeq: 0,
       pendingWake: false,
       consecutiveRejects: 0,
-      turns: 1,
+      turns: willDispatch ? 0 : 1,
       inputTokens: 0,
       outputTokens: 0,
       cacheReadTokens: 0,
@@ -461,9 +507,14 @@ export class SwarmService {
     this.emit({ type: 'swarm.member', swarmId: id, member: coordinator })
     this.emitSwarmSummary(id)
 
-    const snapshot = this.getSnapshot(id)!
     const coordinatorPrompt = buildCoordinatorPrompt(id, title, input.task)
-    return { swarm: snapshot, coordinatorPrompt }
+    if (willDispatch) {
+      this.store.upsertMember(id, { ...coordinator, cursorSeq: opening.seq })
+      void this.dispatchTurn(id, 'coordinator', coordinatorPrompt)
+    }
+
+    const snapshot = this.getSnapshot(id)!
+    return { swarm: snapshot, coordinatorPrompt, coordinatorDispatched: willDispatch }
   }
 
   // ---- Routing Helper ----
@@ -890,7 +941,21 @@ export class SwarmService {
     // Trigger wake or mark `pendingWake` coalescing when target is currently working!
     for (const rName of recipients) {
       if (rName === 'coordinator') {
-        if (input.dispatchWakes !== false && input.author !== 'coordinator' && input.author !== 'human') {
+        const coord = this.store.getMember(input.swarmId, 'coordinator')
+        if (!coord || coord.state === 'killed' || coord.state === 'stopped') continue
+        if (this.isAutonomousCoordinator(coord)) {
+          if (input.author === 'coordinator') continue
+          if (
+            coord.state === 'working' ||
+            coord.state === 'awaiting' ||
+            this.runningTurns.has(`${input.swarmId}:coordinator`)
+          ) {
+            this.store.upsertMember(input.swarmId, { ...coord, pendingWake: true })
+            this.emit({ type: 'swarm.member', swarmId: input.swarmId, member: { ...coord, pendingWake: true } })
+          } else if (input.dispatchWakes !== false) {
+            void this.wakeCoordinator(input.swarmId)
+          }
+        } else if (input.dispatchWakes !== false && input.author !== 'coordinator' && input.author !== 'human') {
           void this.wakeCoordinator(input.swarmId)
         }
         continue
@@ -944,7 +1009,9 @@ export class SwarmService {
     if (unread.length > 0 || member.pendingWake) {
       // Missed an @mention right before parking -> immediately keep awake!
       this.store.upsertMember(swarmId, { ...member, pendingWake: true })
-      if (memberName !== 'coordinator') void this.wakeMember(swarmId, memberName)
+      if (memberName !== 'coordinator' || this.isAutonomousCoordinator(member)) {
+        void this.wakeMember(swarmId, memberName)
+      }
       return { parked: false, unreadCount: unread.length }
     }
 
@@ -1418,14 +1485,21 @@ export class SwarmService {
     }
   }
 
-  // ---- Coordinator Auto-Wake (Bridges into DSH live root Agent.followup) ----
+  // ---- Coordinator Auto-Wake (Autonomous Driver Dispatch OR DSH live root Agent.followup) ----
 
   async wakeCoordinator(swarmId: string): Promise<boolean> {
-    if (this.disposed || !this.onCoordinatorWake) return false
+    if (this.disposed) return false
     const snap = this.getSnapshot(swarmId)
-    if (!snap || !snap.rootSessionId || snap.status !== 'active') return false
+    if (!snap || snap.status !== 'active') return false
     const coord = this.store.getMember(swarmId, 'coordinator')
     if (!coord || coord.state === 'killed' || coord.state === 'stopped') return false
+
+    if (this.isAutonomousCoordinator(coord)) {
+      await this.wakeMember(swarmId, 'coordinator')
+      return true
+    }
+
+    if (!this.onCoordinatorWake || !snap.rootSessionId) return false
 
     const unread = this.store.listPosts(swarmId, {
       channels: [SWARM_EXEC_CHANNEL, SWARM_MAIN_CHANNEL],
@@ -1681,19 +1755,39 @@ export class SwarmService {
       this.store.upsertMember(swarmId, finished)
       this.emit({ type: 'swarm.member', swarmId, member: finished })
 
+      if (!res.ok && finished.error) {
+        this.recordTranscript({
+          swarmId,
+          memberName,
+          kind: 'status',
+          title: '执行失败',
+          text: finished.error,
+          status: 'error',
+        })
+      }
+
       // If the agent produced direct text output without calling board_post, mirror a concise summary to its channel
       if (res.ok && res.output.trim()) {
         const recentByMember = this.store
           .listPosts(swarmId, { channels: finished.channels, afterSeq: member.cursorSeq, limit: 20 })
           .some((p) => p.author === memberName)
         if (!recentByMember) {
-          const parentTarget = finished.parentName ?? 'coordinator'
-          this.postToBoard({
-            swarmId,
-            author: memberName,
-            channel: finished.channels[0] ?? SWARM_MAIN_CHANNEL,
-            text: `@${parentTarget} ${res.output.slice(0, 3000)}`,
-          })
+          if (memberName === 'coordinator') {
+            this.postToBoard({
+              swarmId,
+              author: memberName,
+              channel: SWARM_EXEC_CHANNEL,
+              text: res.output.slice(0, 3000),
+            })
+          } else {
+            const parentTarget = finished.parentName ?? 'coordinator'
+            this.postToBoard({
+              swarmId,
+              author: memberName,
+              channel: finished.channels[0] ?? SWARM_MAIN_CHANNEL,
+              text: `@${parentTarget} ${res.output.slice(0, 3000)}`,
+            })
+          }
         }
       }
     } finally {
