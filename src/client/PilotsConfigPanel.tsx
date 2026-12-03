@@ -143,6 +143,8 @@ export function PilotsConfigPanel({ catalog, onRefreshCatalog }: PilotsConfigPan
   const [acpFeedback, setAcpFeedback] = useState<string | null>(null)
 
   const allowedBackends = catalog?.routingPolicy?.allowedBackends ?? null
+  const coordinatorTarget = catalog?.routingPolicy?.coordinatorTarget ?? null
+  const squadLeadTarget = catalog?.routingPolicy?.squadLeadTarget ?? null
   const isCliAcpOnly =
     Array.isArray(allowedBackends) &&
     allowedBackends.length > 0 &&
@@ -151,6 +153,10 @@ export function PilotsConfigPanel({ catalog, onRefreshCatalog }: PilotsConfigPan
     Array.isArray(allowedBackends) &&
     allowedBackends.length === 1 &&
     allowedBackends[0] === 'dsh-in-process'
+  const flagshipModels = (catalog?.models ?? []).filter(
+    (m) => m.profile.tier === 'architect' || m.profile.tier === 'reasoning',
+  )
+  const leadModelOptions = flagshipModels.length > 0 ? flagshipModels : (catalog?.models ?? [])
 
   const handleSaveCustomAcp = async (disable = false) => {
     setAcpSaving(true)
@@ -189,18 +195,29 @@ export function PilotsConfigPanel({ catalog, onRefreshCatalog }: PilotsConfigPan
     }
   }
 
-  const updateRoutingPolicy = async (next: SwarmBackendKind[] | null, label: string) => {
+  const updatePolicyPatch = async (
+    patch: {
+      allowedBackends?: SwarmBackendKind[] | null
+      coordinatorTarget?: string | null
+      squadLeadTarget?: string | null
+    },
+    label: string,
+  ) => {
     setPolicySaving(true)
     setPolicyFeedback(null)
     try {
-      await swarmApi.setRoutingPolicy(next)
-      setPolicyFeedback(`路由引擎白名单已切换为：${label}`)
+      await swarmApi.setRoutingPolicy(patch)
+      setPolicyFeedback(`路由策略已更新：${label}`)
       await onRefreshCatalog(true)
     } catch (err) {
       setPolicyFeedback(`切换失败：${err instanceof Error ? err.message : String(err)}`)
     } finally {
       setPolicySaving(false)
     }
+  }
+
+  const updateRoutingPolicy = async (next: SwarmBackendKind[] | null, label: string) => {
+    await updatePolicyPatch({ allowedBackends: next }, label)
   }
 
   const toggleSingleBackend = async (backend: SwarmBackendKind) => {
@@ -329,44 +346,108 @@ export function PilotsConfigPanel({ catalog, onRefreshCatalog }: PilotsConfigPan
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-      {/* Section 0: Routing Backend Allowlist (Allowed Backends Policy) */}
+      {/* Section 0: Hierarchical Routing Policy (L0 Coordinator + L1/L2+ MT Flagship Cohort + Sector Scope) */}
       <div className="dsh-swarm-card">
         <div className="dsh-swarm-card-title">
-          <span>0. 蜂群路由引擎白名单（控制自动派单允许调用哪些侧模型）</span>
-          <span className="dsh-swarm-pill" data-tone={allowedBackends ? 'cyan' : 'emerald'}>
-            {allowedBackends
-              ? `当前已锁定：仅路由至 ${allowedBackends.join(' + ')}`
-              : '当前模式：全部已就绪引擎'}
+          <span>0. 蜂群分层路由策略（L0 总控 & 各级 MT 限定各家旗舰 · 扇区内自由调度）</span>
+          <span className="dsh-swarm-pill" data-tone={coordinatorTarget || squadLeadTarget || allowedBackends ? 'cyan' : 'emerald'}>
+            {coordinatorTarget || squadLeadTarget
+              ? `总控/MT 已手选旗舰 · 扇区：${allowedBackends ? allowedBackends.join('+') : '自由调度'}`
+              : allowedBackends
+                ? `总控/MT：各家旗舰自动 · 扇区：${allowedBackends.join(' + ')}`
+                : '默认：总控/MT 各家旗舰 · 扇区内自由调度'}
           </span>
         </div>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 10 }}>
           <button
             type="button"
             disabled={policySaving}
-            className={`dsh-swarm-btn dsh-swarm-btn-sm ${allowedBackends === null ? 'dsh-swarm-btn-primary' : ''}`}
-            onClick={() => void updateRoutingPolicy(null, '全部就绪引擎 (All Ready)')}
+            className={`dsh-swarm-btn dsh-swarm-btn-sm ${allowedBackends === null && !coordinatorTarget && !squadLeadTarget ? 'dsh-swarm-btn-primary' : ''}`}
+            onClick={() =>
+              void updatePolicyPatch(
+                { allowedBackends: null, coordinatorTarget: null, squadLeadTarget: null },
+                '总控 & 各级 MT 自动锁定各家旗舰 · 扇区内自由调度',
+              )
+            }
           >
-            ★ 全部就绪引擎 (默认)
+            ★ 总控/MT 自动选各家旗舰 · 扇区自由 (默认)
           </button>
           <button
             type="button"
             disabled={policySaving}
             className={`dsh-swarm-btn dsh-swarm-btn-sm ${isCliAcpOnly ? 'dsh-swarm-btn-primary' : ''}`}
-            onClick={() => void updateRoutingPolicy(CLI_ACP_BACKENDS, '仅 CLI / ACP 编程智能体')}
+            onClick={() => void updateRoutingPolicy(CLI_ACP_BACKENDS, '扇区仅限 CLI / ACP 智能体')}
           >
-            仅 CLI / ACP 智能体
+            扇区仅 CLI / ACP 智能体
           </button>
           <button
             type="button"
             disabled={policySaving}
             className={`dsh-swarm-btn dsh-swarm-btn-sm ${isApiOnly ? 'dsh-swarm-btn-primary' : ''}`}
-            onClick={() => void updateRoutingPolicy(['dsh-in-process'], '仅多厂商 API / Coding Plan')}
+            onClick={() => void updateRoutingPolicy(['dsh-in-process'], '扇区仅限多厂商 API / Coding Plan')}
           >
-            仅 API / Coding Plan
+            扇区仅 API / Coding Plan
           </button>
         </div>
+
+        {/* Optional Flagship Pinning for L0 Coordinator & L1/L2+ Squad Leads */}
+        <div className="dsh-swarm-grid-2" style={{ gap: 10, marginBottom: 10 }}>
+          <div>
+            <label style={{ fontSize: 11.5, color: '#94a0b8', display: 'block', marginBottom: 4 }}>
+              L0 总控 (Coordinator) 旗舰模型
+            </label>
+            <select
+              className="dsh-swarm-input"
+              disabled={policySaving}
+              value={coordinatorTarget || ''}
+              onChange={(e) => {
+                const val = e.target.value || null
+                const label = val ? catalog.models.find((m) => m.target === val)?.modelLabel || val : '自动选各家旗舰'
+                void updatePolicyPatch({ coordinatorTarget: val }, `L0 总控 → ${label}`)
+              }}
+            >
+              <option value="">默认（自动限定在各家旗舰池内选型）</option>
+              {leadModelOptions.map((m) => (
+                <option key={`coord-${m.target}`} value={m.target}>
+                  ★ [{m.backend}] {m.modelLabel} ({m.profile.tier})
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label style={{ fontSize: 11.5, color: '#94a0b8', display: 'block', marginBottom: 4 }}>
+              L1 / L2+ 各级 MT 主管 (Squad Lead) 旗舰模型
+            </label>
+            <select
+              className="dsh-swarm-input"
+              disabled={policySaving}
+              value={squadLeadTarget || ''}
+              onChange={(e) => {
+                const val = e.target.value || null
+                const label = val ? catalog.models.find((m) => m.target === val)?.modelLabel || val : '自动选各家旗舰'
+                void updatePolicyPatch({ squadLeadTarget: val }, `各级 MT 主管 → ${label}`)
+              }}
+            >
+              <option value="">默认（自动限定在各家旗舰池内帕累托选型）</option>
+              {leadModelOptions.map((m) => (
+                <option key={`lead-${m.target}`} value={m.target}>
+                  ★ [{m.backend}] {m.modelLabel} ({m.profile.tier})
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
-          <span style={{ fontSize: 11.5, color: '#94a0b8', marginRight: 4 }}>细粒度开关：</span>
+          <span style={{ fontSize: 11.5, color: '#94a0b8', marginRight: 4 }}>扇区内部成员允许引擎：</span>
+          <button
+            type="button"
+            disabled={policySaving}
+            className={`dsh-swarm-btn dsh-swarm-btn-sm ${allowedBackends === null ? 'dsh-swarm-btn-primary' : ''}`}
+            onClick={() => void updateRoutingPolicy(null, '扇区内部自由调度')}
+          >
+            {allowedBackends === null ? '✓ ' : '○ '}全部自由使用
+          </button>
           {BACKEND_LABELS.map((b) => {
             const active = allowedBackends === null || allowedBackends.includes(b.id)
             return (
@@ -386,7 +467,7 @@ export function PilotsConfigPanel({ catalog, onRefreshCatalog }: PilotsConfigPan
         </div>
         <div style={{ fontSize: 11.5, color: policyFeedback?.startsWith('切换失败') ? '#fda4af' : '#94a0b8', marginTop: 8 }}>
           {policyFeedback ||
-            '开启白名单后，Router 二阶段帕累托选型、429 熔断漂移与分形子代理扩展均严格只从所选引擎池中调度，绝不会回落到未勾选的外部 API。'}
+            '默认策略：L0 总控与 L1/L2+ 各级 MT 主管自动限制在各家旗舰模型池内路由（也可在上方按需锁定某款旗舰），各扇区内部成员则按下方允许引擎自由调度。'}
         </div>
       </div>
 

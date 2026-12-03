@@ -714,12 +714,25 @@ export class SwarmStore {
     const row = this.db.prepare('SELECT value_json FROM settings WHERE key = ?').get('routing_policy') as
       | { value_json: string }
       | undefined
-    if (!row) return { allowedBackends: null }
-    const parsed = safeJson<{ allowedBackends?: unknown }>(row.value_json, {})
-    if (!Array.isArray(parsed.allowedBackends) || parsed.allowedBackends.length === 0) {
-      return { allowedBackends: null }
-    }
-    return { allowedBackends: parsed.allowedBackends.map(String) as SwarmBackendKind[] }
+    if (!row) return { allowedBackends: null, coordinatorTarget: null, squadLeadTarget: null }
+    const parsed = safeJson<{
+      allowedBackends?: unknown
+      coordinatorTarget?: unknown
+      squadLeadTarget?: unknown
+    }>(row.value_json, {})
+    const allowedBackends =
+      Array.isArray(parsed.allowedBackends) && parsed.allowedBackends.length > 0
+        ? (parsed.allowedBackends.map(String) as SwarmBackendKind[])
+        : null
+    const coordinatorTarget =
+      typeof parsed.coordinatorTarget === 'string' && parsed.coordinatorTarget.trim()
+        ? parsed.coordinatorTarget.trim()
+        : null
+    const squadLeadTarget =
+      typeof parsed.squadLeadTarget === 'string' && parsed.squadLeadTarget.trim()
+        ? parsed.squadLeadTarget.trim()
+        : null
+    return { allowedBackends, coordinatorTarget, squadLeadTarget }
   }
 
   setRoutingPolicy(policy: SwarmRoutingPolicy): SwarmRoutingPolicy {
@@ -727,6 +740,14 @@ export class SwarmStore {
       allowedBackends:
         Array.isArray(policy.allowedBackends) && policy.allowedBackends.length > 0
           ? ([...new Set(policy.allowedBackends)] as SwarmBackendKind[])
+          : null,
+      coordinatorTarget:
+        typeof policy.coordinatorTarget === 'string' && policy.coordinatorTarget.trim()
+          ? policy.coordinatorTarget.trim()
+          : null,
+      squadLeadTarget:
+        typeof policy.squadLeadTarget === 'string' && policy.squadLeadTarget.trim()
+          ? policy.squadLeadTarget.trim()
           : null,
     }
     this.db

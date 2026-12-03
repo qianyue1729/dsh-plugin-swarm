@@ -150,11 +150,27 @@ describe('Routing Backend Allowlist, BYO API / CLI / ACP & CustomAcpDriver', () 
     ]
 
     const store1 = new SwarmStore(dbPath)
-    expect(store1.getRoutingPolicy()).toEqual({ allowedBackends: null })
-    store1.setRoutingPolicy({ allowedBackends: ['claude-code', 'gemini-cli'] })
-    expect(store1.getRoutingPolicy()).toEqual({ allowedBackends: ['claude-code', 'gemini-cli'] })
-    store1.setRoutingPolicy({ allowedBackends: null })
-    expect(store1.getRoutingPolicy()).toEqual({ allowedBackends: null })
+    expect(store1.getRoutingPolicy()).toEqual({
+      allowedBackends: null,
+      coordinatorTarget: null,
+      squadLeadTarget: null,
+    })
+    store1.setRoutingPolicy({
+      allowedBackends: ['claude-code', 'gemini-cli'],
+      coordinatorTarget: 'gemini-cli::google::gemini-2.5-pro',
+      squadLeadTarget: 'claude-code::anthropic::claude-sonnet-4-5',
+    })
+    expect(store1.getRoutingPolicy()).toEqual({
+      allowedBackends: ['claude-code', 'gemini-cli'],
+      coordinatorTarget: 'gemini-cli::google::gemini-2.5-pro',
+      squadLeadTarget: 'claude-code::anthropic::claude-sonnet-4-5',
+    })
+    store1.setRoutingPolicy({ allowedBackends: null, coordinatorTarget: null, squadLeadTarget: null })
+    expect(store1.getRoutingPolicy()).toEqual({
+      allowedBackends: null,
+      coordinatorTarget: null,
+      squadLeadTarget: null,
+    })
 
     const service1 = new SwarmService({
       store: store1,
@@ -164,14 +180,41 @@ describe('Routing Backend Allowlist, BYO API / CLI / ACP & CustomAcpDriver', () 
       drivers,
     })
 
-    service1.setRoutingPolicy(['claude-code', 'gemini-cli'])
-    expect(service1.getRoutingPolicy()).toEqual({ allowedBackends: ['claude-code', 'gemini-cli'] })
+    // Default vendor-neutral OSS policy: coordinator & L1/L2 MT leads route strictly within any vendor's flagship cohort
+    const defaultLead = await new SwarmRouter().route({
+      task: 'Lead core sector',
+      role: 'squad_lead',
+      models: mixed,
+    })
+    expect(['deepseek-reasoner', 'claude-sonnet-4-5', 'gpt-5', 'glm-4.7', 'gemini-2.5-pro']).toContain(defaultLead.modelId)
 
+    // Optional user pinning of L0 Coordinator & L1/L2 MT leads while keeping sector workers free
+    service1.setRoutingPolicy({
+      allowedBackends: null,
+      coordinatorTarget: 'gemini-cli::google::gemini-2.5-pro',
+      squadLeadTarget: 'gemini-cli::google::gemini-2.5-pro',
+    })
     const { swarm } = await service1.startSwarm({
-      title: 'BYO Allowlist Test',
-      task: 'Verify strict backend allowlist',
+      title: 'BYO Flagship Leadership Test',
+      task: 'Verify L0 Coordinator + L1/L2 MT flagship pinning with free sector workers',
       workspacePath: repoDir,
     })
+    const coord = swarm.members.find((m) => m.name === 'coordinator')!
+    expect(coord.modelId).toBe('gemini-2.5-pro')
+
+    const l1 = await service1.createSquad({
+      swarmId: swarm.id,
+      callerName: 'coordinator',
+      squadId: 'core',
+      title: 'Core Sector',
+      goal: 'Core work',
+      workspace: 'inherit',
+      dispatch: false,
+    })
+    expect(l1.lead.modelId).toBe('gemini-2.5-pro')
+
+    service1.setRoutingPolicy({ allowedBackends: ['claude-code', 'gemini-cli'] })
+    expect(service1.getRoutingPolicy().allowedBackends).toEqual(['claude-code', 'gemini-cli'])
 
     const routed = await service1.routeSubtask({
       swarmId: swarm.id,
@@ -191,7 +234,11 @@ describe('Routing Backend Allowlist, BYO API / CLI / ACP & CustomAcpDriver', () 
     store1.close()
 
     const store2 = new SwarmStore(dbPath)
-    expect(store2.getRoutingPolicy()).toEqual({ allowedBackends: ['claude-code', 'gemini-cli'] })
+    expect(store2.getRoutingPolicy()).toEqual({
+      allowedBackends: ['claude-code', 'gemini-cli'],
+      coordinatorTarget: 'gemini-cli::google::gemini-2.5-pro',
+      squadLeadTarget: 'gemini-cli::google::gemini-2.5-pro',
+    })
     store2.close()
   })
 

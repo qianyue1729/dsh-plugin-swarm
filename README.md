@@ -53,13 +53,12 @@ flowchart TB
     export DSH_SWARM_CUSTOM_ACP_MODELS="pro-coder,fast-coder"
     ```
 
-### 2. Two-Stage Pareto Router & Strict Backend Allowlist
+### 2. Two-Stage Pareto Router, Flagship Leadership Enforcement & Role-Pinned Routing (`v1.1.0`)
 - **Stage 1 (Difficulty Tiering)**: Classifies subtasks into `architect`, `reasoning`, `balanced`, `fast`, or `vision_qa` via an optional local 4B semantic router (`/v1/systemone`) or deterministic offline heuristics.
-- **Stage 2 (Pareto Model Selection)**: Combines capability priors, **Online Bayesian EMA calibration** (`[-6, +6]`), USD cost penalty, Coding Plan / quota health preference, per-provider concurrency bucket spillover, and flagship enforcement for Squad Leads (`squad_lead`).
-- **Strict Routing Backend Allowlist (`allowedBackends`)**:
-  - Default is **All Ready Engines (`null`)**.
-  - Users can restrict routing at runtime in **Pilots & Quotas → Section 0**, via `POST /api/dsh-swarm/router/policy`, or via `DSH_SWARM_ALLOWED_BACKENDS` (e.g., `claude-code,gemini-cli` or `dsh-in-process`).
-  - Enforced consistently across auto-routing, 429 quota failover, and fractal sub-squad expansion.
+- **Stage 2 (Pareto Model Selection)**: Combines capability priors, **Online Bayesian EMA calibration** (`[-6, +6]`), USD cost penalty, Coding Plan / quota health preference, and per-provider concurrency bucket spillover.
+- **Hierarchical Role Policy (`coordinatorTarget` / `squadLeadTarget` / `allowedBackends`)**:
+  - **L0 Coordinator & L1/L2+ MT Squad Leads**: Automatically restricted to **any vendor's flagship cohort** (`Claude Opus/Sonnet`, `GPT-5/4.1/o3`, `Gemini 2.5/3 Pro`, `DeepSeek Reasoner/R1`, `GLM-4.7`, `Qwen3-Max`, `Kimi-K2`), and optionally pinnable to any specific flagship model in **Pilots & Quotas → Section 0** (or via `DSH_SWARM_COORDINATOR_TARGET` / `DSH_SWARM_SQUAD_LEAD_TARGET`, with automatic same-backend sibling flagship failover on 429).
+  - **Sector Members (Workers & Verifiers)**: Default is **All Ready Engines (`null`)** for free cost/speed-optimal routing inside every sector, or optionally narrowed to **CLI / ACP Only**, **API / Coding Plan Only**, or any backend subset via `allowedBackends` / `DSH_SWARM_ALLOWED_BACKENDS`.
 
 ### 3. Production Swarm Orchestration Engine
 - **Two-Level Git Worktree Isolation**: `main ← swarm/squad-<id> ← swarm/w-<id>-<member>` prevents parallel edits from colliding.

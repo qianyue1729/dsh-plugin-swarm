@@ -311,8 +311,63 @@ export class SwarmRouter {
     activeByBucket?: Readonly<Record<string, number>>
     excludeTargets?: readonly string[]
     allowedBackends?: readonly SwarmBackendKind[] | null
+    /** Optional role-pinned target (e.g. L0 Coordinator or L1/L2+ Squad Lead locked to a specific flagship model). */
+    pinnedTarget?: string | null
   }): Promise<SwarmRoutingDecision> {
     const startMs = this.now()
+    const excluded = new Set(input.excludeTargets ?? [])
+
+    if (input.pinnedTarget && input.pinnedTarget.trim()) {
+      const pin = input.pinnedTarget.trim()
+      const exact = input.models.find(
+        (m) => (m.target === pin || m.modelId === pin) && !excluded.has(m.target) && !this.isTargetQuotaExhausted(m.target),
+      )
+      if (exact) {
+        const tier: SwarmRoutingTier = input.requiresVision ? 'vision_qa' : 'architect'
+        const roleLabel = input.role === 'coordinator' ? '总控 (L0)' : '各级 MT 主管'
+        return {
+          tier,
+          source: input.failover ? 'failover' : 'explicit',
+          confidence: 1.0,
+          target: exact.target,
+          backend: exact.backend,
+          providerId: exact.providerId,
+          modelId: exact.modelId,
+          modelLabel: exact.modelLabel,
+          effort: defaultEffortForTier(tier, exact.efforts, Boolean(input.escalated)),
+          bucket: bucketForOption(exact),
+          latencyMs: Math.max(1, this.now() - startMs),
+          reason: `策略锁定：${roleLabel}固定使用 ${exact.modelLabel}`,
+        }
+      }
+      const pinBackend = pin.includes('::') ? (pin.split('::')[0] as SwarmBackendKind) : null
+      if (pinBackend) {
+        const sibling = input.models.find(
+          (m) =>
+            m.backend === pinBackend &&
+            isFlagshipModel(m.modelId) &&
+            !excluded.has(m.target) &&
+            !this.isTargetQuotaExhausted(m.target),
+        )
+        if (sibling) {
+          const tier: SwarmRoutingTier = input.requiresVision ? 'vision_qa' : 'architect'
+          return {
+            tier,
+            source: 'failover',
+            confidence: 0.95,
+            target: sibling.target,
+            backend: sibling.backend,
+            providerId: sibling.providerId,
+            modelId: sibling.modelId,
+            modelLabel: sibling.modelLabel,
+            effort: defaultEffortForTier(tier, sibling.efforts, true),
+            bucket: bucketForOption(sibling),
+            latencyMs: Math.max(1, this.now() - startMs),
+            reason: `策略锁定同厂商备选旗舰 (${sibling.modelLabel})`,
+          }
+        }
+      }
+    }
 
     // Stage 1: Tier classification (local 4B with 60s cache + 30s cooldown, or deterministic heuristic fallback)
     let tier: SwarmRoutingTier
@@ -363,7 +418,6 @@ export class SwarmRouter {
       throw new Error(`没有可用的健康模型${hint}，请先在「接入与额度」检查对应引擎是否已安装并就绪。`)
     }
 
-    const excluded = new Set(input.excludeTargets ?? [])
     let candidates = scopedModels.filter(
       (m) => !isExcludedModel(m.modelId, m.modelLabel) && !excluded.has(m.target) && !this.isTargetQuotaExhausted(m.target),
     )
@@ -380,8 +434,8 @@ export class SwarmRouter {
     const healthy = candidates.filter((m) => m.quota.state !== 'exhausted')
     const pool = healthy.length > 0 ? healthy : candidates
 
-    const isSquadLead = input.role === 'squad_lead'
-    const flagshipPool = isSquadLead ? pool.filter((m) => isFlagshipModel(m.modelId)) : []
+    const isLeadership = input.role === 'squad_lead' || input.role === 'coordinator'
+    const flagshipPool = isLeadership ? pool.filter((m) => isFlagshipModel(m.modelId)) : []
     const evalPool = flagshipPool.length > 0 ? flagshipPool : pool
 
     const floor = TIER_DEFAULTS[tier].floor + (input.escalated ? 4 : 0)

@@ -137,10 +137,29 @@ export function createSwarmHttpHandler(options: {
 
       if (method === 'POST' && pathname === '/router/policy') {
         const body = await readJsonBody(req)
-        const allowed = Array.isArray(body.allowedBackends)
-          ? (body.allowedBackends.map(String).filter(Boolean) as never[])
-          : null
-        const policy = service.setRoutingPolicy(allowed)
+        const patch: {
+          allowedBackends?: never[] | null
+          coordinatorTarget?: string | null
+          squadLeadTarget?: string | null
+        } = {}
+        if ('allowedBackends' in body) {
+          patch.allowedBackends = Array.isArray(body.allowedBackends)
+            ? (body.allowedBackends.map(String).filter(Boolean) as never[])
+            : null
+        }
+        if ('coordinatorTarget' in body) {
+          patch.coordinatorTarget =
+            typeof body.coordinatorTarget === 'string' && body.coordinatorTarget.trim()
+              ? body.coordinatorTarget.trim()
+              : null
+        }
+        if ('squadLeadTarget' in body) {
+          patch.squadLeadTarget =
+            typeof body.squadLeadTarget === 'string' && body.squadLeadTarget.trim()
+              ? body.squadLeadTarget.trim()
+              : null
+        }
+        const policy = service.setRoutingPolicy(patch)
         sendJson(res, 200, policy)
         return
       }

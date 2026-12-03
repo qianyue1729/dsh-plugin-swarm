@@ -188,22 +188,61 @@ export class SwarmService {
 
   getRoutingPolicy(): SwarmRoutingPolicy {
     const stored = this.store.getRoutingPolicy()
-    if (stored.allowedBackends && stored.allowedBackends.length > 0) return stored
-    const envRaw = (process.env.DSH_SWARM_ALLOWED_BACKENDS || '').trim()
-    if (envRaw) {
-      const parsed = envRaw
-        .split(/[\s,;]+/)
-        .map((s) => s.trim())
-        .filter(Boolean) as SwarmBackendKind[]
-      if (parsed.length > 0) return { allowedBackends: parsed }
+    let allowedBackends = stored.allowedBackends && stored.allowedBackends.length > 0 ? stored.allowedBackends : null
+    if (!allowedBackends) {
+      const envRaw = (process.env.DSH_SWARM_ALLOWED_BACKENDS || '').trim()
+      if (envRaw) {
+        const parsed = envRaw
+          .split(/[\s,;]+/)
+          .map((s) => s.trim())
+          .filter(Boolean) as SwarmBackendKind[]
+        if (parsed.length > 0) allowedBackends = parsed
+      }
     }
-    return { allowedBackends: null }
+    const coordinatorTarget =
+      stored.coordinatorTarget || (process.env.DSH_SWARM_COORDINATOR_TARGET || '').trim() || null
+    const squadLeadTarget =
+      stored.squadLeadTarget || (process.env.DSH_SWARM_SQUAD_LEAD_TARGET || '').trim() || null
+    return { allowedBackends, coordinatorTarget, squadLeadTarget }
   }
 
-  setRoutingPolicy(allowedBackends: readonly SwarmBackendKind[] | null): SwarmRoutingPolicy {
-    const saved = this.store.setRoutingPolicy({
-      allowedBackends: allowedBackends && allowedBackends.length > 0 ? [...allowedBackends] : null,
-    })
+  setRoutingPolicy(
+    input:
+      | readonly SwarmBackendKind[]
+      | null
+      | {
+          allowedBackends?: readonly SwarmBackendKind[] | null
+          coordinatorTarget?: string | null
+          squadLeadTarget?: string | null
+        },
+  ): SwarmRoutingPolicy {
+    const cur = this.store.getRoutingPolicy()
+    let next: SwarmRoutingPolicy
+    if (input === null || Array.isArray(input)) {
+      next = {
+        ...cur,
+        allowedBackends: input && input.length > 0 ? [...input] : null,
+      }
+    } else {
+      const patch = input as {
+        allowedBackends?: readonly SwarmBackendKind[] | null
+        coordinatorTarget?: string | null
+        squadLeadTarget?: string | null
+      }
+      next = {
+        allowedBackends:
+          patch.allowedBackends !== undefined
+            ? patch.allowedBackends && patch.allowedBackends.length > 0
+              ? [...patch.allowedBackends]
+              : null
+            : cur.allowedBackends,
+        coordinatorTarget:
+          patch.coordinatorTarget !== undefined ? patch.coordinatorTarget || null : cur.coordinatorTarget ?? null,
+        squadLeadTarget:
+          patch.squadLeadTarget !== undefined ? patch.squadLeadTarget || null : cur.squadLeadTarget ?? null,
+      }
+    }
+    const saved = this.store.setRoutingPolicy(next)
     this.invalidateCatalogCache()
     return saved
   }
@@ -352,13 +391,40 @@ export class SwarmService {
       workspacePath: input.workspacePath,
     })
 
+    const policy = this.getRoutingPolicy()
+    let coordBackend: SwarmBackendKind = input.coordinatorBackend ?? 'dsh-in-process'
+    let coordProvider = input.coordinatorProviderId ?? 'deepseek'
+    let coordModelId = input.coordinatorModelId ?? 'deepseek-reasoner'
+    let coordModelLabel = input.coordinatorModelId ?? 'Coordinator (Active Session)'
+    let coordLastRoute: SwarmRouteSummary | null = null
+
+    if (!input.coordinatorModelId && !input.coordinatorBackend && policy.coordinatorTarget) {
+      const catalog = await this.getCatalog()
+      const matched = catalog.models.find(
+        (m) => m.target === policy.coordinatorTarget || m.modelId === policy.coordinatorTarget,
+      )
+      if (matched) {
+        coordBackend = matched.backend
+        coordProvider = matched.providerId
+        coordModelId = matched.modelId
+        coordModelLabel = matched.modelLabel
+        coordLastRoute = {
+          tier: 'architect',
+          source: 'explicit',
+          confidence: 1,
+          latencyMs: 1,
+          reason: `策略锁定：总控 (L0) 固定使用 ${matched.modelLabel}`,
+        }
+      }
+    }
+
     const coordinator: SwarmMember = {
       name: 'coordinator',
       role: 'coordinator',
-      backend: input.coordinatorBackend ?? 'dsh-in-process',
-      providerId: input.coordinatorProviderId ?? 'deepseek',
-      modelId: input.coordinatorModelId ?? 'deepseek-reasoner',
-      modelLabel: input.coordinatorModelId ?? 'Coordinator (Active Session)',
+      backend: coordBackend,
+      providerId: coordProvider,
+      modelId: coordModelId,
+      modelLabel: coordModelLabel,
       effort: 'high',
       capability: 'develop',
       state: 'working',
@@ -378,6 +444,7 @@ export class SwarmService {
       lastActiveAt: now,
       createdAt: now,
       error: null,
+      lastRoute: coordLastRoute,
       brief: input.task,
     }
     this.store.upsertMember(id, coordinator)
@@ -421,6 +488,12 @@ export class SwarmService {
       }
     }
     const policy = this.getRoutingPolicy()
+    const pinnedTarget =
+      input.role === 'squad_lead'
+        ? (policy.squadLeadTarget ?? null)
+        : input.role === 'coordinator'
+          ? (policy.coordinatorTarget ?? null)
+          : null
     const decision = await this.router.route({
       task: input.task,
       models: catalog.models,
@@ -432,6 +505,7 @@ export class SwarmService {
       activeByBucket,
       excludeTargets: input.excludeTargets,
       allowedBackends: policy.allowedBackends,
+      pinnedTarget,
     })
     this.store.bumpCounters(input.swarmId, {
       routerCalls: 1,

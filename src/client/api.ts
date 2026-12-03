@@ -169,10 +169,20 @@ export const swarmApi = {
     return requestJson<SwarmCatalogSnapshot>(`/catalog${refresh ? '?refresh=1' : ''}`)
   },
 
-  async setRoutingPolicy(allowedBackends: string[] | null): Promise<{ allowedBackends: string[] | null }> {
+  async setRoutingPolicy(
+    input:
+      | string[]
+      | null
+      | {
+          allowedBackends?: string[] | null
+          coordinatorTarget?: string | null
+          squadLeadTarget?: string | null
+        },
+  ): Promise<{ allowedBackends: string[] | null; coordinatorTarget?: string | null; squadLeadTarget?: string | null }> {
+    const body = input === null || Array.isArray(input) ? { allowedBackends: input } : input
     return requestJson('/router/policy', {
       method: 'POST',
-      body: JSON.stringify({ allowedBackends }),
+      body: JSON.stringify(body),
     })
   },
 

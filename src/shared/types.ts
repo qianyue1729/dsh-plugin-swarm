@@ -349,8 +349,12 @@ export interface PilotDetectionStatus {
 }
 
 export interface SwarmRoutingPolicy {
-  /** When non-null and non-empty, SwarmRouter & failover strictly restrict routing to these backends only. */
+  /** When non-null and non-empty, sector workers & verifiers strictly restrict routing to these backends only. null = free across all ready backends. */
   allowedBackends: SwarmBackendKind[] | null
+  /** Optional pinned canonical target (`<backend>::<providerId>::<modelId>`) for the L0 Coordinator. */
+  coordinatorTarget?: string | null
+  /** Optional pinned canonical target (`<backend>::<providerId>::<modelId>`) for all L1/L2+ MT Squad Leads (`squad_lead`). */
+  squadLeadTarget?: string | null
 }
 
 export interface CustomAcpConfig {
