@@ -91,10 +91,12 @@ export function findAgyCli(home = os.homedir(), envPath = process.env.PATH ?? ''
 }
 
 const ANTIGRAVITY_DEFAULT_MODELS: ReadonlyArray<{ id: string; label: string; efforts: string[] }> = [
-  { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro (ACP)', efforts: ['low', 'medium', 'high'] },
-  { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash (ACP)', efforts: ['low', 'medium', 'high'] },
-  { id: 'claude-sonnet-4', label: 'Claude Sonnet 4 (ACP)', efforts: ['medium', 'high'] },
-  { id: 'claude-opus-4', label: 'Claude Opus 4 (ACP)', efforts: ['medium', 'high', 'max'] },
+  { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon (ACP)', efforts: ['medium', 'high', 'max'] },
+  { id: 'gemini-4-argon', label: 'Gemini 4 Argon (ACP)', efforts: ['low', 'medium', 'high', 'max'] },
+  { id: 'gemini-4-neon', label: 'Gemini 4 Neon (ACP)', efforts: ['low', 'medium', 'high', 'xhigh'] },
+  { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen (ACP)', efforts: ['low', 'medium', 'high'] },
+  { id: 'claude-opus-5.5', label: 'Claude Opus 5.5 (ACP)', efforts: ['medium', 'high', 'max'] },
+  { id: 'claude-sonnet-5.5', label: 'Claude Sonnet 5.5 (ACP)', efforts: ['medium', 'high'] },
 ]
 
 function resolveAntigravityModels(): ReadonlyArray<{ id: string; label: string; efforts: string[] }> {

@@ -53,12 +53,12 @@ flowchart TB
     export DSH_SWARM_CUSTOM_ACP_MODELS="pro-coder,fast-coder"
     ```
 
-### 2. Two-Stage Pareto Router, Flagship Leadership Enforcement & Role-Pinned Routing (`v1.1.0`)
+### 2. Two-Stage Pareto Router, Frontier Flagship Leadership Enforcement & Role-Pinned Routing (`v1.2.0`)
 - **Stage 1 (Difficulty Tiering)**: Classifies subtasks into `architect`, `reasoning`, `balanced`, `fast`, or `vision_qa` via an optional local 4B semantic router (`/v1/systemone`) or deterministic offline heuristics.
 - **Stage 2 (Pareto Model Selection)**: Combines capability priors, **Online Bayesian EMA calibration** (`[-6, +6]`), USD cost penalty, Coding Plan / quota health preference, and per-provider concurrency bucket spillover.
 - **Hierarchical Role Policy (`coordinatorTarget` / `squadLeadTarget` / `allowedBackends`)**:
-  - **L0 Coordinator & L1/L2+ MT Squad Leads**: Automatically restricted to **any vendor's flagship cohort** (`Claude Opus/Sonnet`, `GPT-5/4.1/o3`, `Gemini 2.5/3 Pro`, `DeepSeek Reasoner/R1`, `GLM-4.7`, `Qwen3-Max`, `Kimi-K2`), and optionally pinnable to any specific flagship model in **Pilots & Quotas → Section 0** (or via `DSH_SWARM_COORDINATOR_TARGET` / `DSH_SWARM_SQUAD_LEAD_TARGET`, with automatic same-backend sibling flagship failover on 429).
-  - **Sector Members (Workers & Verifiers)**: Default is **All Ready Engines (`null`)** for free cost/speed-optimal routing inside every sector, or optionally narrowed to **CLI / ACP Only**, **API / Coding Plan Only**, or any backend subset via `allowedBackends` / `DSH_SWARM_ALLOWED_BACKENDS`.
+  - **L0 Coordinator & L1/L2+ MT Squad Leads**: Automatically restricted to **each lab's latest frontier flagship cohort** — **Google** (`gemini-4-carbon`, `gemini-4-argon`, `gemini-4-neon`), **Anthropic** (`claude-opus-5.5`, `claude-fable-5.2`, `claude-sonnet-5.5`), **OpenAI** (`gpt-6.2-astra`, `gpt-6.2-sol`), **DeepSeek** (`deepseek-v4-pro`), **Zhipu GLM** (`glm-5.4`), **Alibaba Qwen** (`qwen4-max`), **Moonshot Kimi** (`kimi-k3.1-pro`), **xAI** (`grok-4.7`) — and optionally pinnable to any specific flagship model in **Pilots & Quotas → Section 0** (or via `DSH_SWARM_COORDINATOR_TARGET` / `DSH_SWARM_SQUAD_LEAD_TARGET`, with automatic same-vendor sibling flagship failover on 429).
+  - **Sector Members (Workers & Verifiers)**: Default is **All Ready Engines (`null`)** for free cost/speed-optimal routing inside every sector (e.g. `gemini-4-hydrogen`, `claude-haiku-5.5`, `gpt-6-luna`, `deepseek-flash`, `glm-5.3-flash`, `qwen3.8-flash`, `kimi-k3.1-pro-highspeed`), or optionally narrowed to **CLI / ACP Only**, **API / Coding Plan Only**, or any backend subset via `allowedBackends` / `DSH_SWARM_ALLOWED_BACKENDS`.
 
 ### 3. Production Swarm Orchestration Engine
 - **Two-Level Git Worktree Isolation**: `main ← swarm/squad-<id> ← swarm/w-<id>-<member>` prevents parallel edits from colliding.

@@ -6,7 +6,7 @@ import { detectSystemProxyEnv } from '../src/core/drivers/antigravity.ts'
 import { CustomAcpDriver } from '../src/core/drivers/custom-acp.ts'
 import type { SwarmExecutionDriver } from '../src/core/drivers/types.ts'
 import { SwarmSecretStore } from '../src/core/providers.ts'
-import { SwarmRouter, classifyModel } from '../src/core/router.ts'
+import { SwarmRouter, classifyModel, isFlagshipModel } from '../src/core/router.ts'
 import { SwarmService } from '../src/core/service.ts'
 import { SwarmStore } from '../src/core/store.ts'
 import { SwarmWorkspaceManager } from '../src/core/workspace.ts'
@@ -274,6 +274,38 @@ describe('Routing Backend Allowlist, BYO API / CLI / ACP & CustomAcpDriver', () 
     driver.saveConfig(null)
     const afterDisable = await driver.detect()
     expect(afterDisable.installed).toBe(false)
+  })
+
+  it('recognizes all latest 2026 frontier flagships while excluding fast/lite tiers from leadership pool', () => {
+    const flagships = [
+      'gemini-4-carbon',
+      'gemini-4-argon',
+      'gemini-4-neon',
+      'claude-opus-5.5',
+      'claude-fable-5.2',
+      'claude-sonnet-5.5',
+      'gpt-6.2-astra',
+      'gpt-6.2-sol',
+      'deepseek-v4-pro',
+      'glm-5.4',
+      'qwen4-max',
+      'kimi-k3.1-pro',
+      'grok-4.7',
+    ]
+    for (const id of flagships) {
+      expect(isFlagshipModel(id), `expected flagship: ${id}`).toBe(true)
+    }
+    const nonFlagships = [
+      'gemini-4-hydrogen',
+      'claude-haiku-5.5',
+      'gpt-6-luna',
+      'glm-5.3-flash',
+      'kimi-k3.1-pro-highspeed',
+      'qwen3.8-flash',
+    ]
+    for (const id of nonFlagships) {
+      expect(isFlagshipModel(id), `expected non-flagship: ${id}`).toBe(false)
+    }
   })
 
   it('detectSystemProxyEnv forwards explicit proxy vars and sets localhost NO_PROXY', () => {

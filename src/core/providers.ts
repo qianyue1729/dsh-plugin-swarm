@@ -16,10 +16,10 @@ export const CODING_PLAN_PRESETS: readonly CodingPlanPreset[] = [
     api: 'openai-completions',
     defaultBaseUrl: 'https://api.deepseek.com/v1',
     defaultApiKeyEnv: 'DEEPSEEK_API_KEY',
-    description: 'DeepSeek Chat / Reasoner 官方接口，高性价比推理与编码主力',
+    description: 'DeepSeek V4 Pro / V4.1 Flash 官方接口，高性价比推理与多模态编码主力',
     defaultModels: [
-      { id: 'deepseek-reasoner', name: 'DeepSeek Reasoner', tier: 'reasoning', contextWindow: 131072, efforts: ['medium', 'high'] },
-      { id: 'deepseek-chat', name: 'DeepSeek Chat', tier: 'balanced', contextWindow: 131072 },
+      { id: 'deepseek-v4-pro', name: 'DeepSeek V4 Pro', tier: 'architect', vision: true, contextWindow: 262144, efforts: ['medium', 'high'] },
+      { id: 'deepseek-flash', name: 'DeepSeek V4.1 Flash', tier: 'fast', vision: true, contextWindow: 262144 },
     ],
   },
   {
@@ -29,10 +29,11 @@ export const CODING_PLAN_PRESETS: readonly CodingPlanPreset[] = [
     api: 'openai-completions',
     defaultBaseUrl: 'https://open.bigmodel.cn/api/coding/paas/v4',
     defaultApiKeyEnv: 'ZHIPU_CODING_API_KEY',
-    description: '智谱编程套餐专线，高并发编码与单元测试首选（支持 5h/周额度直读）',
+    description: '智谱编程套餐专线，GLM-5.4 旗舰 + 5.3 Flash 高并发编码（支持 5h/周额度直读）',
     defaultModels: [
-      { id: 'glm-4.7', name: 'GLM-4.7', tier: 'architect', vision: true, contextWindow: 200000, efforts: ['low', 'high', 'max'] },
-      { id: 'glm-4.5-air', name: 'GLM-4.5 Air', tier: 'fast', contextWindow: 131072 },
+      { id: 'glm-5.4', name: 'GLM-5.4', tier: 'architect', vision: true, contextWindow: 200000, efforts: ['low', 'high', 'max'] },
+      { id: 'glm-5.4-fast', name: 'GLM-5.4 Fast', tier: 'reasoning', vision: true, contextWindow: 200000, efforts: ['low', 'high'] },
+      { id: 'glm-5.3-flash', name: 'GLM-5.3 Flash', tier: 'fast', contextWindow: 131072 },
     ],
   },
   {
@@ -42,11 +43,12 @@ export const CODING_PLAN_PRESETS: readonly CodingPlanPreset[] = [
     api: 'anthropic-messages',
     defaultBaseUrl: 'https://api.anthropic.com',
     defaultApiKeyEnv: 'ANTHROPIC_API_KEY',
-    description: 'Claude Opus / Sonnet / Haiku 原生 Messages 协议，强架构规划与代码审查',
+    description: 'Claude Opus 5.5 / Fable 5.2 / Sonnet 5.5 / Haiku 5.5 原生 Messages 协议',
     defaultModels: [
-      { id: 'claude-opus-4-1', name: 'Claude Opus 4.1', tier: 'architect', vision: true, contextWindow: 200000, efforts: ['medium', 'high', 'max'] },
-      { id: 'claude-sonnet-4-5', name: 'Claude Sonnet 4.5', tier: 'reasoning', vision: true, contextWindow: 200000, efforts: ['medium', 'high'] },
-      { id: 'claude-haiku-4-5', name: 'Claude Haiku 4.5', tier: 'fast', vision: true, contextWindow: 200000 },
+      { id: 'claude-opus-5.5', name: 'Claude Opus 5.5', tier: 'architect', vision: true, contextWindow: 1000000, efforts: ['medium', 'high', 'max'] },
+      { id: 'claude-fable-5.2', name: 'Claude Fable 5.2', tier: 'architect', vision: true, contextWindow: 1000000, efforts: ['medium', 'high', 'max'] },
+      { id: 'claude-sonnet-5.5', name: 'Claude Sonnet 5.5', tier: 'reasoning', vision: true, contextWindow: 1000000, efforts: ['medium', 'high'] },
+      { id: 'claude-haiku-5.5', name: 'Claude Haiku 5.5', tier: 'fast', vision: true, contextWindow: 200000 },
     ],
   },
   {
@@ -56,11 +58,12 @@ export const CODING_PLAN_PRESETS: readonly CodingPlanPreset[] = [
     api: 'openai-responses',
     defaultBaseUrl: 'https://api.openai.com/v1',
     defaultApiKeyEnv: 'OPENAI_API_KEY',
-    description: 'OpenAI Responses 接口，支持 GPT-5 / o3 / mini 档位路由',
+    description: 'OpenAI GPT-6.2 Astra / Sol / Terra / Luna Responses 接口',
     defaultModels: [
-      { id: 'gpt-5', name: 'GPT-5', tier: 'architect', vision: true, contextWindow: 200000, efforts: ['medium', 'high', 'max'] },
-      { id: 'o3', name: 'o3', tier: 'reasoning', contextWindow: 200000, efforts: ['medium', 'high'] },
-      { id: 'gpt-5-mini', name: 'GPT-5 Mini', tier: 'fast', vision: true, contextWindow: 200000 },
+      { id: 'gpt-6.2-astra', name: 'GPT-6.2 Astra', tier: 'architect', vision: true, contextWindow: 1000000, efforts: ['medium', 'high', 'max'] },
+      { id: 'gpt-6.2-sol', name: 'GPT-6.2 Sol', tier: 'balanced', vision: true, contextWindow: 1000000, efforts: ['low', 'medium', 'high'] },
+      { id: 'gpt-6.1-terra', name: 'GPT-6.1 Terra', tier: 'vision_qa', vision: true, contextWindow: 256000 },
+      { id: 'gpt-6-luna', name: 'GPT-6 Luna', tier: 'fast', vision: true, contextWindow: 256000 },
     ],
   },
   {
@@ -72,8 +75,8 @@ export const CODING_PLAN_PRESETS: readonly CodingPlanPreset[] = [
     defaultApiKeyEnv: 'VOLCENGINE_ARK_API_KEY',
     description: '火山方舟编程套餐，适合国内高速大并发编码与单测分片',
     defaultModels: [
-      { id: 'doubao-seed-code', name: 'Doubao Seed Code', tier: 'balanced', contextWindow: 256000 },
-      { id: 'deepseek-r1', name: 'DeepSeek R1 (Ark)', tier: 'reasoning', contextWindow: 131072 },
+      { id: 'doubao-seed-2.0-code', name: 'Doubao Seed 2.0 Code', tier: 'reasoning', vision: true, contextWindow: 256000 },
+      { id: 'deepseek-v4-pro', name: 'DeepSeek V4 Pro (Ark)', tier: 'architect', contextWindow: 262144 },
     ],
   },
   {
@@ -83,10 +86,10 @@ export const CODING_PLAN_PRESETS: readonly CodingPlanPreset[] = [
     api: 'openai-completions',
     defaultBaseUrl: 'https://api.moonshot.cn/v1',
     defaultApiKeyEnv: 'MOONSHOT_API_KEY',
-    description: 'Kimi K2 / Coding Plan，长上下文代码库理解与深度推理',
+    description: 'Kimi K3.1 Pro 百万上下文代码库理解与深度推理',
     defaultModels: [
-      { id: 'kimi-k2-0905-preview', name: 'Kimi K2', tier: 'reasoning', contextWindow: 262144, efforts: ['medium', 'high'] },
-      { id: 'kimi-k2-turbo-preview', name: 'Kimi K2 Turbo', tier: 'fast', contextWindow: 262144 },
+      { id: 'kimi-k3.1-pro', name: 'Kimi K3.1 Pro', tier: 'architect', vision: true, contextWindow: 1000000, efforts: ['medium', 'high'] },
+      { id: 'kimi-k3.1-pro-highspeed', name: 'Kimi K3.1 Pro Highspeed', tier: 'fast', vision: true, contextWindow: 1000000 },
     ],
   },
   {
@@ -96,11 +99,11 @@ export const CODING_PLAN_PRESETS: readonly CodingPlanPreset[] = [
     api: 'openai-completions',
     defaultBaseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
     defaultApiKeyEnv: 'DASHSCOPE_API_KEY',
-    description: 'Qwen-Max / Qwen-Coder 兼容接口，中文文档与多语言工程能力强',
+    description: 'Qwen4-Max 百万上下文旗舰与 Qwen3.8-Flash 高速通道',
     defaultModels: [
-      { id: 'qwen3-max', name: 'Qwen3 Max', tier: 'architect', vision: true, contextWindow: 262144 },
-      { id: 'qwen3-coder-plus', name: 'Qwen3 Coder Plus', tier: 'balanced', contextWindow: 262144 },
-      { id: 'qwen3-coder-flash', name: 'Qwen3 Coder Flash', tier: 'fast', contextWindow: 131072 },
+      { id: 'qwen4-max', name: 'Qwen4 Max', tier: 'architect', vision: true, contextWindow: 1000000 },
+      { id: 'qwen3.8-max', name: 'Qwen3.8 Max', tier: 'reasoning', vision: true, contextWindow: 262144 },
+      { id: 'qwen3.8-flash', name: 'Qwen3.8 Flash', tier: 'fast', contextWindow: 262144 },
     ],
   },
   {
@@ -110,11 +113,13 @@ export const CODING_PLAN_PRESETS: readonly CodingPlanPreset[] = [
     api: 'openai-completions',
     defaultBaseUrl: 'https://openrouter.ai/api/v1',
     defaultApiKeyEnv: 'OPENROUTER_API_KEY',
-    description: '单一 Key 路由全球多家旗舰与高速模型',
+    description: '单一 Key 路由全球各家最新旗舰（Gemini 4 / Claude 5.5 / GPT-6.2 / DeepSeek V4）',
     defaultModels: [
-      { id: 'anthropic/claude-sonnet-4-5', name: 'Claude Sonnet 4.5 (OR)', tier: 'architect', vision: true, contextWindow: 200000 },
-      { id: 'google/gemini-2.5-pro', name: 'Gemini 2.5 Pro (OR)', tier: 'reasoning', vision: true, contextWindow: 1000000 },
-      { id: 'google/gemini-2.5-flash', name: 'Gemini 2.5 Flash (OR)', tier: 'fast', vision: true, contextWindow: 1000000 },
+      { id: 'google/gemini-4-carbon', name: 'Gemini 4 Carbon (OR)', tier: 'architect', vision: true, contextWindow: 1000000 },
+      { id: 'google/gemini-4-argon', name: 'Gemini 4 Argon (OR)', tier: 'architect', vision: true, contextWindow: 1000000 },
+      { id: 'anthropic/claude-opus-5.5', name: 'Claude Opus 5.5 (OR)', tier: 'architect', vision: true, contextWindow: 1000000 },
+      { id: 'openai/gpt-6.2-astra', name: 'GPT-6.2 Astra (OR)', tier: 'architect', vision: true, contextWindow: 1000000 },
+      { id: 'google/gemini-4-hydrogen', name: 'Gemini 4 Hydrogen (OR)', tier: 'fast', vision: true, contextWindow: 1000000 },
     ],
   },
   {

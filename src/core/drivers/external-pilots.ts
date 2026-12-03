@@ -128,9 +128,10 @@ export class ClaudeCodeDriver implements SwarmExecutionDriver {
     const bin = resolveExecutableOnPath(['claude'])
     if (!bin) return []
     const defs = [
-      { id: 'claude-opus-4-1', label: 'Claude Opus 4.1 (CLI)', efforts: ['medium', 'high', 'max'] },
-      { id: 'claude-sonnet-4-5', label: 'Claude Sonnet 4.5 (CLI)', efforts: ['medium', 'high'] },
-      { id: 'claude-haiku-4-5', label: 'Claude Haiku 4.5 (CLI)', efforts: ['low', 'medium'] },
+      { id: 'claude-opus-5.5', label: 'Claude Opus 5.5 (CLI)', efforts: ['medium', 'high', 'max'] },
+      { id: 'claude-fable-5.2', label: 'Claude Fable 5.2 (CLI)', efforts: ['medium', 'high', 'max'] },
+      { id: 'claude-sonnet-5.5', label: 'Claude Sonnet 5.5 (CLI)', efforts: ['medium', 'high'] },
+      { id: 'claude-haiku-5.5', label: 'Claude Haiku 5.5 (CLI)', efforts: ['low', 'medium'] },
     ]
     return defs.map((m) => ({
       target: `${this.backend}::anthropic::${m.id}`,
@@ -487,9 +488,9 @@ export class CodexDriver implements SwarmExecutionDriver {
     const bin = resolveExecutableOnPath(['codex'])
     if (!bin) return []
     const defs = [
-      { id: 'gpt-5-codex', label: 'GPT-5 Codex', efforts: ['medium', 'high', 'max'] },
-      { id: 'o3', label: 'o3 (Codex)', efforts: ['medium', 'high'] },
-      { id: 'gpt-5-mini', label: 'GPT-5 Mini (Codex)', efforts: ['low', 'medium'] },
+      { id: 'gpt-6.2-astra', label: 'GPT-6.2 Astra (Codex)', efforts: ['medium', 'high', 'max'] },
+      { id: 'gpt-6.2-sol', label: 'GPT-6.2 Sol (Codex)', efforts: ['low', 'medium', 'high'] },
+      { id: 'gpt-6-luna', label: 'GPT-6 Luna (Codex)', efforts: ['low', 'medium'] },
     ]
     return defs.map((m) => ({
       target: `${this.backend}::openai::${m.id}`,
@@ -1094,8 +1095,9 @@ export function createGeminiCliDriver(): GenericAcpPilotDriver {
     loginHint: '在终端运行 `gemini` 登录 Google 账号或配置 GEMINI_API_KEY。',
     readOnlySupported: false,
     defaultModels: [
-      { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro (CLI)', vision: true, efforts: ['medium', 'high'] },
-      { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash (CLI)', vision: true, efforts: ['low', 'medium'] },
+      { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon (CLI)', vision: true, efforts: ['medium', 'high', 'max'] },
+      { id: 'gemini-4-argon', label: 'Gemini 4 Argon (CLI)', vision: true, efforts: ['low', 'medium', 'high'] },
+      { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen (CLI)', vision: true, efforts: ['low', 'medium'] },
     ],
   })
 }

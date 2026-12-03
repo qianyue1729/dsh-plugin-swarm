@@ -30,33 +30,38 @@ export const SYSTEMONE_TIER_OPTIONS: readonly string[] = [
   'vision_qa: screenshot visual inspection, UI layout verification, canvas/WebGL rendering QA',
 ]
 
-const FAST_RE = /(?:^|[-_/.])(flashx?|highspeed|ultrafast|fast|lite|mini|haiku|spark|turbo|speed)(?:$|[-_/.])/i
-const ARCHITECT_RE = /(?:^|[-_/.])(opus|gemini-(?:2\.5|3)(?:\.\d+)?-pro|gpt-(?:4\.1|5)(?:\.\d+)?(?!-mini|-fast)|qwen[34](?:\.\d+)?-max|glm-4\.7(?!-fast|-air)|deepseek-reasoner)(?:$|[-_/.])/i
-const REASONING_RE = /(?:^|[-_/.])(sonnet|deepseek-r1|reasoner|o[34]|kimi-k2|glm-4\.7|doubao-seed|coder-plus)(?:$|[-_/.])/i
-const VISION_RE = /(gemini-|claude-|gpt-[45]|glm-4\.6v|qwen[34]|kimi-k2|doubao-seed)/i
+const FAST_RE = /(?:^|[-_/.])(flashx?|highspeed|ultrafast|fast|lite|mini|haiku|hydrogen|luna|spark|turbo|speed)(?:$|[-_/.])/i
+const ARCHITECT_RE =
+  /(?:^|[-_/.])(opus|claude-fable|gemini-4-(?:carbon|argon|neon)|gemini-(?:2\.5|[3-9])(?:\.\d+)?-pro|gpt-[5-9](?:\.\d+)?(?:-(?:astra|sol|codex|pro))?(?!-mini|-fast|-ultrafast|-luna)|qwen(?:3\.8|[4-9])(?:\.\d+)?-max|glm-(?:4\.7|[5-9](?:\.\d+)?)(?!-fast|-flash|-highspeed|-air)|deepseek-(?:v[4-9]-pro|reasoner)|(?:kimi-)?k[3-9](?:\.\d+)?-pro(?!-highspeed)|grok-[4-9](?:\.\d+)?(?!-fast|-mini))(?:$|[-_/.])/i
+const REASONING_RE =
+  /(?:^|[-_/.])(sonnet|terra|deepseek-r[1-9]|reasoner|o[3-9]|kimi-k[2-9]|k[3-9]\.\d+-pro|glm-5\.(?:3|4)-fast|glm-5\.3|doubao-seed|coder-plus|mimo)(?:$|[-_/.])/i
+const VISION_RE = /(gemini-|claude-|gpt-[4-9]|glm-(?:4\.6v|5\.[3-9](?!-highspeed))|qwen[3-9]|kimi-k[2-9]|k[3-9]\.\d+-pro|deepseek-(?:v4|flash)|doubao-seed|grok-[4-9])/i
 const EXCLUDED_VERTICAL_RE = /(?:^|[-_.])(legal)(?:$|[-_.])/i
 
 const MT_FLAGSHIP_RE =
-  /(?:^|[-_/.])(gemini-(?:2\.5|3)(?:\.\d+)?-pro|claude-opus|claude-sonnet|gpt-(?:4\.1|5)(?:\.\d+)?(?!-mini|-fast)|o[34](?!-mini)|deepseek-(?:r1|reasoner)|kimi-k2|qwen[34](?:\.\d+)?-max|glm-4\.7)(?:$|[-_.])/i
+  /(?:^|[-_/.])(gemini-4-(?:carbon|argon|neon)|gemini-(?:2\.5|[3-9])(?:\.\d+)?-pro|claude-opus|claude-fable|claude-sonnet|gpt-[5-9](?:\.\d+)?(?:-(?:astra|sol|codex|pro))?(?!-mini|-fast|-ultrafast|-luna)|o[3-9](?!-mini)|deepseek-(?:v[4-9]-pro|r[1-9]|reasoner)|(?:kimi-)?k[3-9](?:\.\d+)?(?:-pro)?(?!-highspeed|-turbo)|qwen(?:3\.8|[4-9])(?:\.\d+)?-max|glm-(?:4\.7|5\.[3-9])(?!-fast|-flash|-highspeed|-air)|grok-[4-9](?:\.\d+)?(?!-fast|-mini))(?:$|[-_.])/i
 
 type NormalizedRates = { input: number; output: number; cacheRead: number }
 
 const MODEL_RATES: ReadonlyArray<{ pattern: RegExp; rates: NormalizedRates; codingScore: number; speed: number }> = [
-  { pattern: /opus/i, rates: { input: 15.0, output: 75.0, cacheRead: 1.5 }, codingScore: 62, speed: 58 },
-  { pattern: /claude.*sonnet/i, rates: { input: 3.0, output: 15.0, cacheRead: 0.3 }, codingScore: 58, speed: 78 },
-  { pattern: /claude.*haiku/i, rates: { input: 0.8, output: 4.0, cacheRead: 0.08 }, codingScore: 45, speed: 125 },
-  { pattern: /gemini-.*pro/i, rates: { input: 2.5, output: 15.0, cacheRead: 0.25 }, codingScore: 58, speed: 88 },
-  { pattern: /gemini.*flash|gemini.*lite/i, rates: { input: 0.3, output: 1.2, cacheRead: 0.03 }, codingScore: 46, speed: 165 },
-  { pattern: /gpt-5(?:\.\d+)?-codex|codex/i, rates: { input: 4.0, output: 16.0, cacheRead: 0.4 }, codingScore: 60, speed: 78 },
-  { pattern: /gpt-(?:4\.1|5)(?:\.\d+)?(?!-mini|-fast)|o[34](?!-mini)/i, rates: { input: 5.0, output: 20.0, cacheRead: 0.5 }, codingScore: 59, speed: 72 },
-  { pattern: /gpt.*mini|gpt.*fast/i, rates: { input: 0.4, output: 1.6, cacheRead: 0.04 }, codingScore: 46, speed: 135 },
-  { pattern: /glm-4\.7(?!-fast|-air)/i, rates: { input: 1.2, output: 4.8, cacheRead: 0.15 }, codingScore: 55, speed: 92 },
-  { pattern: /glm-(?:4\.5-air|.*(?:flash|highspeed|fast))/i, rates: { input: 0.15, output: 0.6, cacheRead: 0.02 }, codingScore: 46, speed: 170 },
-  { pattern: /deepseek-(?:r1|reasoner)/i, rates: { input: 0.55, output: 2.19, cacheRead: 0.14 }, codingScore: 56, speed: 88 },
-  { pattern: /deepseek.*(?:chat|flash|v3)/i, rates: { input: 0.27, output: 1.1, cacheRead: 0.07 }, codingScore: 49, speed: 135 },
-  { pattern: /kimi-k2/i, rates: { input: 0.8, output: 3.2, cacheRead: 0.1 }, codingScore: 55, speed: 96 },
-  { pattern: /qwen3-coder|qwen[34](?:\.\d+)?-max/i, rates: { input: 1.2, output: 4.8, cacheRead: 0.15 }, codingScore: 54, speed: 95 },
-  { pattern: /qwen|doubao/i, rates: { input: 0.4, output: 1.6, cacheRead: 0.06 }, codingScore: 47, speed: 125 },
+  { pattern: /claude-opus|claude-fable/i, rates: { input: 15.0, output: 75.0, cacheRead: 1.5 }, codingScore: 64, speed: 60 },
+  { pattern: /claude.*sonnet/i, rates: { input: 3.0, output: 15.0, cacheRead: 0.3 }, codingScore: 60, speed: 82 },
+  { pattern: /claude.*haiku/i, rates: { input: 0.8, output: 4.0, cacheRead: 0.08 }, codingScore: 47, speed: 135 },
+  { pattern: /gemini-4-carbon/i, rates: { input: 3.5, output: 18.0, cacheRead: 0.35 }, codingScore: 64, speed: 78 },
+  { pattern: /gemini-4-(?:argon|neon)|gemini-.*pro/i, rates: { input: 2.5, output: 15.0, cacheRead: 0.25 }, codingScore: 62, speed: 90 },
+  { pattern: /gemini-4-hydrogen|gemini.*flash|gemini.*lite/i, rates: { input: 0.3, output: 1.2, cacheRead: 0.03 }, codingScore: 49, speed: 170 },
+  { pattern: /gpt-6(?:\.\d+)?-astra|gpt-[5-9](?:\.\d+)?-codex/i, rates: { input: 5.0, output: 20.0, cacheRead: 0.5 }, codingScore: 64, speed: 76 },
+  { pattern: /gpt-6(?:\.\d+)?-sol|gpt-[5-9](?:\.\d+)?(?!-mini|-fast|-luna|-terra)|o[3-9](?!-mini)/i, rates: { input: 3.0, output: 12.0, cacheRead: 0.3 }, codingScore: 60, speed: 90 },
+  { pattern: /gpt-6(?:\.\d+)?-terra/i, rates: { input: 1.5, output: 6.0, cacheRead: 0.15 }, codingScore: 55, speed: 115 },
+  { pattern: /gpt.*(?:luna|mini|fast|ultrafast)/i, rates: { input: 0.4, output: 1.6, cacheRead: 0.04 }, codingScore: 48, speed: 150 },
+  { pattern: /glm-(?:5\.4|4\.7)(?!-fast|-air|-flash)/i, rates: { input: 1.2, output: 4.8, cacheRead: 0.15 }, codingScore: 59, speed: 95 },
+  { pattern: /glm-(?:4\.5-air|5\.[3-9]-.*(?:flash|highspeed|fast))/i, rates: { input: 0.15, output: 0.6, cacheRead: 0.02 }, codingScore: 48, speed: 175 },
+  { pattern: /deepseek-(?:v[4-9]-pro|r[1-9]|reasoner)/i, rates: { input: 0.55, output: 2.19, cacheRead: 0.14 }, codingScore: 60, speed: 92 },
+  { pattern: /deepseek.*(?:flash|chat|v3)/i, rates: { input: 0.25, output: 1.0, cacheRead: 0.06 }, codingScore: 51, speed: 145 },
+  { pattern: /(?:kimi-)?k3(?:\.\d+)?-pro(?!-highspeed)|kimi-k[2-9]/i, rates: { input: 0.8, output: 3.2, cacheRead: 0.1 }, codingScore: 59, speed: 96 },
+  { pattern: /qwen(?:4|3\.8)-max|qwen3-coder/i, rates: { input: 1.2, output: 4.8, cacheRead: 0.15 }, codingScore: 59, speed: 96 },
+  { pattern: /grok-[4-9]/i, rates: { input: 2.0, output: 10.0, cacheRead: 0.2 }, codingScore: 58, speed: 105 },
+  { pattern: /qwen|doubao|mimo/i, rates: { input: 0.4, output: 1.6, cacheRead: 0.06 }, codingScore: 49, speed: 130 },
 ]
 
 const TIER_DEFAULTS: Record<SwarmRoutingTier, { rates: NormalizedRates; codingScore: number; speed: number; floor: number }> = {
@@ -77,6 +82,7 @@ export function isExcludedModel(modelId: string, label?: string): boolean {
 export function isFlagshipModel(modelId: string): boolean {
   if (isExcludedModel(modelId)) return false
   const part = modelId.includes('/') ? modelId.slice(modelId.lastIndexOf('/') + 1) : modelId
+  if (FAST_RE.test(part)) return false
   return MT_FLAGSHIP_RE.test(part)
 }
 
