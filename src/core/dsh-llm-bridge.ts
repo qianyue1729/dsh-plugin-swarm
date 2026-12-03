@@ -270,20 +270,20 @@ export class SwarmDshLlmAdapter implements DshLlmAdapterLike {
   private readonly getDriver: (backend: SwarmBackendKind) => SwarmExecutionDriver | undefined
   private readonly listConfiguredProviders: () => ConfiguredProvider[]
   private readonly secrets: SwarmSecretStore
-  private readonly defaultCwd: () => string
+  private readonly resolveCwd: (sessionId?: string) => string
 
   constructor(deps: {
     getCatalog: (force?: boolean) => Promise<{ models: SwarmModelOption[] }>
     getDriver: (backend: SwarmBackendKind) => SwarmExecutionDriver | undefined
     listConfiguredProviders: () => ConfiguredProvider[]
     secrets: SwarmSecretStore
-    defaultCwd?: () => string
+    resolveCwd?: (sessionId?: string) => string
   }) {
     this.getCatalog = deps.getCatalog
     this.getDriver = deps.getDriver
     this.listConfiguredProviders = deps.listConfiguredProviders
     this.secrets = deps.secrets
-    this.defaultCwd = deps.defaultCwd ?? (() => process.cwd())
+    this.resolveCwd = deps.resolveCwd ?? (() => process.cwd())
   }
 
   /**
@@ -580,7 +580,7 @@ export class SwarmDshLlmAdapter implements DshLlmAdapterLike {
         swarmId: swarmKey,
         memberName: memberKey,
         sessionId: existingPilotSession,
-        cwd: this.defaultCwd(),
+        cwd: this.resolveCwd(options.sessionId),
         providerId: pilot.backend === 'antigravity' ? 'google' : pilot.backend,
         modelId: options.model,
         effort: options.reasoningEffort ?? null,

@@ -79,6 +79,9 @@ interface DshHostContext {
   agents?: {
     get?: (sessionId: string) => { followup?: (msg: unknown) => void } | undefined
   }
+  sessions?: {
+    get?: (sessionId: string) => { header?: { cwd?: string } } | undefined
+  }
 }
 
 export function apply(ctx: DshHostContext, config: PluginConfig = {}): void {
@@ -585,7 +588,7 @@ export function apply(ctx: DshHostContext, config: PluginConfig = {}): void {
       input: { hint: '[--model <模型>] <任务目标> | status | models | stop', attachments: true },
       handler: async (inv: {
         agent?: {
-          session?: { id?: string }
+          session?: { id?: string; header?: { cwd?: string } }
           cwd?: string
           model?: { provider?: string; model?: string }
           config?: { provider?: string; model?: string }
@@ -595,7 +598,11 @@ export function apply(ctx: DshHostContext, config: PluginConfig = {}): void {
       }) => {
         const raw = (inv.rawInput ?? '').trim()
         const sessionId = inv.agent?.session?.id ?? null
-        const cwd = inv.agent?.cwd || process.cwd()
+        const cwd =
+          inv.agent?.session?.header?.cwd ||
+          (sessionId ? readOptional<DshHostContext['sessions']>(ctx, 'sessions')?.get?.(sessionId)?.header?.cwd : undefined) ||
+          inv.agent?.cwd ||
+          process.cwd()
 
         if (!raw || raw === 'status') {
           const list = service.listSwarms()
@@ -726,6 +733,9 @@ export function apply(ctx: DshHostContext, config: PluginConfig = {}): void {
       getDriver: (backend) => service.getDriver(backend),
       listConfiguredProviders: () => store.listProviders(),
       secrets,
+      resolveCwd: (sid) =>
+        (sid ? readOptional<DshHostContext['sessions']>(ctx, 'sessions')?.get?.(sid)?.header?.cwd : undefined) ||
+        process.cwd(),
     })
     let regHandle: DshAdapterRegistrationHandle | null = null
     let disposed = false
